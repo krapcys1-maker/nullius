@@ -5,6 +5,7 @@ import { getConsecutiveFailureInfo, isCircuitOpen, isCircuitWarn } from "./circu
 import { assessSourceCoverage, providersNeedingRetrieval } from "./source-coverage";
 import { isVerificationStale, isRankingStale } from "./evidence-freshness";
 import { hasPendingQueries, getExecutedQueries } from "./requested-queries";
+import { assessRunStagnation } from "./stagnation";
 
 /**
  * SupervisorAgent
@@ -194,9 +195,65 @@ async function scheduleOrBlock(
   return { kind: "schedule", agentName, phase, reason };
 }
 
+/**
+ * Agents that acquire new knowledge. When a run has stopped learning, these
+ * are the ones still costing money for nothing; everything else either
+ * consumes what is already there or moves toward a verdict.
+ */
+const KNOWLEDGE_ACQUISITION_AGENTS: SupervisorScientistName[] = [
+  "LiteratureRetrievalAgent",
+  "DomainRetrievalAgent",
+  "GenerationAgent",
+  "EvolutionAgent",
+];
+
 export async function pickNextAction(run: ResearchRun, session: AgentSession): Promise<SupervisorAction> {
   const s = await readSupervisorState(run, session);
-  const isDisabled = (name: SupervisorScientistName) => s.disabledAgents.has(name);
+
+  // The general form of a defect this file has now patched three times.
+  //
+  // `retrievalUnsatisfiable` below and MAX_COMPLETION_ASSESSMENTS further down
+  // were each written after watching one specific run burn its budget in one
+  // specific loop. Both are correct and both are narrow, and V5
+  // (cmtaax6o2…, 2026-08-26) found a third way through anyway: 26 completed
+  // steps, the last knowledge growth at step 10, and retrieval passes 6 to 13
+  // fetching literally nothing — zero retrieved, zero stored, zero rejected.
+  // V4 never showed it only because it ran out of money after three passes.
+  //
+  // Enumerating loops one at a time is losing. This asks the question none of
+  // the specific guards ask: is the run still learning anything? If not, the
+  // agents that acquire knowledge are switched off and the run proceeds to a
+  // verdict on what it has.
+  //
+  // Deliberately not a hard stop. The run still reflects, verifies, ranks,
+  // assesses completion and writes its report — a stagnant run must still be
+  // able to say what it found, and killing it outright would turn "we stopped
+  // learning" into "we produced nothing", which is a different claim.
+  //
+  // detectStagnation() itself stays advisory and never acts; the decision to
+  // act lives here. Measurement and policy in one function is how a wrong
+  // measurement becomes a wrong action with nothing in between to inspect.
+  const stagnation = await assessRunStagnation(run.id);
+  const disabled = new Set(s.disabledAgents);
+  if (stagnation.stagnating) {
+    for (const a of KNOWLEDGE_ACQUISITION_AGENTS) disabled.add(a);
+    await emitEvent({
+      runId: run.id,
+      sessionId: session.id,
+      agentName: "Supervisor",
+      eventType: "stagnation_detected",
+      title: "Run has stopped learning — acquisition agents disabled",
+      message: stagnation.reason,
+      payload: {
+        reason: stagnation.reason,
+        stepsSinceProgress: stagnation.stepsSinceProgress,
+        lastProgressAtStep: stagnation.lastProgressAtStep,
+        totals: stagnation.totals,
+        disabledAgents: KNOWLEDGE_ACQUISITION_AGENTS,
+      },
+    });
+  }
+  const isDisabled = (name: SupervisorScientistName) => disabled.has(name);
   const schedule = (agentName: SupervisorScientistName, phase: string, reason: string) =>
     scheduleOrBlock(run, session, agentName, phase, reason);
 

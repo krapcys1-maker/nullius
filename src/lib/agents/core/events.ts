@@ -33,6 +33,11 @@ export interface EmitEventInput {
     | "budget_limit"
     | "circuit_warn"
     | "circuit_reset"
+    // Sibling of circuit_warn and deliberately distinct from it: the breaker
+    // fires on failures, this fires when everything succeeds and nothing is
+    // learned. One event type for both would erase the difference in the
+    // durable log, and the difference is the whole point.
+    | "stagnation_detected"
     | "user_message"
     | "config_updated"
     | "step_skipped"

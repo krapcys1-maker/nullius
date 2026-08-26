@@ -19,8 +19,24 @@ vi.mock("@/lib/db/prisma", () => {
 });
 vi.mock("@/lib/agents/core/events", () => ({ emitEvent: vi.fn() }));
 
+// Stagnation is computed from durable rows, which this file mocks away. Mocked
+// as its own module so the existing cases keep exercising exactly what they
+// exercised before — the default verdict is "healthy" and the guard never
+// fires — while the two cases at the bottom can turn it on deliberately.
+vi.mock("@/lib/agents/core/stagnation", () => ({
+  assessRunStagnation: vi.fn(async () => ({
+    stagnating: false,
+    reason: "knowledge grew within the last 3 step(s)",
+    stepsSinceProgress: 0,
+    nPoints: 8,
+    lastProgressAtStep: 8,
+    totals: { sources: 20, groundedEvidence: 12, hypotheses: 4 },
+  })),
+}));
+
 import { pickNextAction } from "@/lib/agents/core/supervisor";
 import { prisma } from "@/lib/db/prisma";
+import { assessRunStagnation } from "@/lib/agents/core/stagnation";
 
 const baseRun = {
   id: "r1",
@@ -85,6 +101,17 @@ function stubCounts(opts: {
   // No failure history by default — the circuit breaker (scheduleOrBlock)
   // should be a no-op for these gate-selection tests unless a test opts in.
   vi.mocked(prisma.agentTask.findMany).mockResolvedValue([] as never);
+  // Healthy by default, set here rather than in the vi.mock factory because
+  // the reset between tests wipes factory implementations. Every gate-selection
+  // case below therefore behaves exactly as it did before the guard existed.
+  vi.mocked(assessRunStagnation).mockResolvedValue({
+    stagnating: false,
+    reason: "knowledge grew within the last 3 step(s)",
+    stepsSinceProgress: 0,
+    nPoints: 8,
+    lastProgressAtStep: 8,
+    totals: { sources: 20, groundedEvidence: 12, hypotheses: 4 },
+  } as never);
   // No circuit_reset event by default — getConsecutiveFailureInfo's reset
   // boundary should be a no-op for these tests unless one opts in.
   vi.mocked(prisma.agentEvent.findFirst).mockResolvedValue(null);
@@ -507,4 +534,52 @@ describe("supervisor.pickNextAction — GenerationAgent headroom guard", () => {
   // under the current control flow regardless of this guard, pre-existing
   // and unrelated to this fix — guarded defensively above, not separately
   // tested here since there's no legitimate reachable state to construct.
+});
+
+
+/**
+ * Run cmtaax6o2… (V5, 2026-08-26) completed 26 steps, last learned anything at
+ * step 10, and spent the remaining sixteen re-confirming what it had — eight of
+ * those were retrieval passes that fetched nothing at all. Two narrower guards
+ * in this file already exist for two earlier no-op loops; V5 found a third way
+ * through. These cover the general form.
+ */
+describe("a run that has stopped learning stops buying", () => {
+  const stagnant = {
+    stagnating: true,
+    reason: "no new sources, grounded evidence or hypotheses for 16 consecutive completed step(s) — last growth at step 10",
+    stepsSinceProgress: 16,
+    nPoints: 26,
+    lastProgressAtStep: 10,
+    totals: { sources: 14, groundedEvidence: 11, hypotheses: 6 },
+  };
+
+  it("does not schedule retrieval again once the run has stagnated", async () => {
+    vi.mocked(assessRunStagnation).mockResolvedValueOnce(stagnant as never);
+    // Initialized, one retrieval pass done: without the guard this returns
+    // LiteratureRetrievalAgent, which is precisely the pass that fetched
+    // nothing eight times in a row.
+    stubCounts({ init: 1, lit: 1 });
+
+    const action = await pickNextAction(baseRun, baseSession);
+
+    if (action.kind === "schedule") {
+      expect(action.agentName).not.toBe("LiteratureRetrievalAgent");
+      expect(action.agentName).not.toBe("DomainRetrievalAgent");
+      expect(action.agentName).not.toBe("GenerationAgent");
+      expect(action.agentName).not.toBe("EvolutionAgent");
+    }
+  });
+
+  it("still lets a stagnant run reach a verdict rather than killing it", async () => {
+    vi.mocked(assessRunStagnation).mockResolvedValueOnce(stagnant as never);
+    stubCounts({ init: 1, lit: 1, hypotheses: 6, reflection: 1, verification: 1, ranking: 1, evolution: 1, clusterCount: 2 });
+
+    const action = await pickNextAction(baseRun, baseSession);
+
+    // Whatever it picks, it must not be a dead end: a run that stopped
+    // learning must still be able to say what it found. Reporting nothing
+    // would turn "we stopped learning" into "we produced nothing".
+    expect(["schedule", "assess_completion", "final_report", "complete"]).toContain(action.kind);
+  });
 });
