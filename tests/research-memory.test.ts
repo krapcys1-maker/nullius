@@ -112,8 +112,16 @@ describe("write gate", () => {
     expect(validateWriteGate(VERIFIED)).toEqual({ allowed: true });
   });
 
-  it("[5] allows NEGATIVE_EVIDENCE", () => {
-    expect(validateWriteGate({ memoryType: "NEGATIVE_EVIDENCE", content: "X did not replicate." }).allowed).toBe(true);
+  it("[5] allows NEGATIVE_EVIDENCE that says what would overturn it", () => {
+    // Used to pass with content alone. A negative with no reopen condition is
+    // a dead end for every run that recalls it — see tests/reopen-condition.test.ts.
+    expect(
+      validateWriteGate({
+        memoryType: "NEGATIVE_EVIDENCE",
+        content: "X did not replicate.",
+        reopenCondition: "Reopen if an independent replication reports a positive effect.",
+      }).allowed,
+    ).toBe(true);
   });
 
   it("[4] blocks a record with an unrecognized memoryType", () => {
@@ -131,10 +139,14 @@ describe("write gate", () => {
     expect(r.reason).toMatch(/rejectionReason/);
   });
 
-  it("allows REJECTED_HYPOTHESIS with a rejectionReason", () => {
+  it("allows REJECTED_HYPOTHESIS with both a rejectionReason and a way back", () => {
     expect(
-      validateWriteGate({ memoryType: "REJECTED_HYPOTHESIS", content: "H3", rejectionReason: "duplicate of H1" })
-        .allowed,
+      validateWriteGate({
+        memoryType: "REJECTED_HYPOTHESIS",
+        content: "H3",
+        rejectionReason: "duplicate of H1",
+        reopenCondition: "Reopen if H1 is itself refuted, since H3 was only ever dropped as its duplicate.",
+      }).allowed,
     ).toBe(true);
   });
 
@@ -217,7 +229,11 @@ describe("HindsightResearchMemoryProvider", () => {
 
     const provider = new HindsightResearchMemoryProvider("http://127.0.0.1:8888");
     await provider.retain(VERIFIED);
-    await provider.retain({ memoryType: "NEGATIVE_EVIDENCE", content: "did not replicate" });
+    await provider.retain({
+      memoryType: "NEGATIVE_EVIDENCE",
+      content: "did not replicate",
+      reopenCondition: "Reopen on an independent replication.",
+    });
     await provider.retain({ memoryType: "OPEN_QUESTION", content: "does X generalize to Y?" });
 
     expect(seenTags[0]).toContain("namespace:research_verified");

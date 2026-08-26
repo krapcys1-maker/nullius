@@ -40,6 +40,22 @@ export function validateWriteGate(record: MemoryRecordInput): WriteGateResult {
   if (record.memoryType === "REJECTED_HYPOTHESIS" && !record.rejectionReason?.trim()) {
     return { allowed: false, reason: "REJECTED_HYPOTHESIS requires a non-empty rejectionReason" };
   }
+  // A negative without a way out is a dead end for every run that recalls it:
+  // "this was tried and it failed" carries no way to tell whether it is still
+  // true. Both negative categories must say what would overturn them.
+  //
+  // Deliberately symmetric with rejectionReason rather than folded into it.
+  // Why something was dropped and what would bring it back are different
+  // claims, and a single field would let one silently stand in for the other.
+  if (
+    (record.memoryType === "NEGATIVE_EVIDENCE" || record.memoryType === "REJECTED_HYPOTHESIS") &&
+    !record.reopenCondition?.trim()
+  ) {
+    return {
+      allowed: false,
+      reason: `${record.memoryType} requires a non-empty reopenCondition — a negative that cannot be reopened is indistinguishable from a permanent one`,
+    };
+  }
   if (record.memoryType === "AAMR_VALID_RESULT" && !record.provenance?.trim()) {
     return {
       allowed: false,

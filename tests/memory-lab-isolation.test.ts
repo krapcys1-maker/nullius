@@ -194,6 +194,8 @@ describe("Memory Lab isolation — A (production) vs B (experimental)", () => {
       evidenceStatus: null,
       verificationStatus: null,
       provenance: null,
+      rejectionReason: null,
+      reopenCondition: null,
       confidence: null,
       supersedes: null,
     } as const;

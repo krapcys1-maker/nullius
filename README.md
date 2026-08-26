@@ -133,15 +133,22 @@ Open http://localhost:3000, create a run, and watch the agents work. **Set a
 pnpm test
 ```
 
-480 tests. **No API key is needed for any of them** — nothing in the suite calls a
+501 tests. **No API key is needed for any of them** — nothing in the suite calls a
 model. Services are a different matter, and the numbers are exact because they are
 measured on every push:
 
 | what is running | tests passing |
 |---|---|
-| nothing at all | 391 |
-| PostgreSQL | 475 |
-| PostgreSQL + Redis | 479 (+1 skipped by design) |
+| nothing at all | 412 |
+| PostgreSQL | 495 |
+| PostgreSQL + Redis | 499 |
+| + Hindsight (memory) | 500 (+1 skipped by design) |
+
+CI runs the third row — it has no Hindsight container, so the one memory
+round-trip test does not run there. It is exercised locally by
+`pnpm tsx scripts/smoke-reopen-condition.ts`, which is worth running after any
+change to how memory records are stored: it caught a field that was written
+correctly, passed its gate, and silently failed to come back on recall.
 
 So you can run most of the suite before touching Docker. If you see failures
 mentioning `@prisma/client did not initialize`, run `pnpm db:generate` once — under

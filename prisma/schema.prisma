@@ -666,6 +666,14 @@ model CanonicalMemoryRecord {
   evidenceStatus     String?
   verificationStatus String?
   provenance         String?
+  /// Why a negative was recorded, and what would overturn it. Both were
+  /// Hindsight-metadata-only until 2026-08-26 and so never survived recall:
+  /// toRecallItem() rebuilds records from this table, not from the index's
+  /// echo. rejectionReason had been write-only since it was introduced —
+  /// found by a real retain/recall round trip, not by the unit tests, all of
+  /// which passed throughout.
+  rejectionReason    String?
+  reopenCondition    String?
   confidence         Float?
   supersedes         String?
   supersededBy       String?
@@ -800,6 +808,11 @@ model MemoryLabExperimentalRecord {
   evidenceStatus     String?
   verificationStatus String?
   provenance         String?
+  /// Mirrors CanonicalMemoryRecord — Memory B must stay field-for-field
+  /// identical to Memory A or a parity experiment measures the schema
+  /// difference rather than the retrieval difference.
+  rejectionReason    String?
+  reopenCondition    String?
   confidence         Float?
   supersedes         String?
   supersededBy       String?

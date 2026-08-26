@@ -23,10 +23,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
-    # The suite needs both. 391 of 480 tests pass with no services at all;
-    # Postgres brings that to 475; Redis covers the queue-backed run service,
-    # reaching 479 with one skipped by design. Measured, not assumed — see the
-    # "no services" job below, which pins the first number so it cannot drift.
+    # The suite needs both. 412 of 501 tests pass with no services at all;
+    # Postgres brings that to 495; Redis covers the queue-backed run service,
+    # reaching 499. The last one needs a Hindsight container, which CI does not
+    # run — see scripts/smoke-reopen-condition.ts. Measured, not assumed: the
+    # "no services" job below pins the first number so it cannot drift.
     services:
       postgres:
         image: postgres:16-alpine
@@ -102,11 +103,11 @@ jobs:
       - run: pnpm db:generate
       - name: Run the suite with no database and no Redis
         run: pnpm exec vitest run --reporter=json --outputFile=vitest-report.json || true
-      - name: Assert at least 385 tests pass without any service
+      - name: Assert at least 405 tests pass without any service
         run: |
           passed=$(node -e "console.log(require('./vitest-report.json').numPassedTests)")
           echo "passed with no services: $passed"
-          if [ "$passed" -lt 385 ]; then
-            echo "::error::Only $passed tests pass without services; the README claims 391. Fix the code or fix the README."
+          if [ "$passed" -lt 405 ]; then
+            echo "::error::Only $passed tests pass without services; the README claims 412. Fix the code or fix the README."
             exit 1
           fi

@@ -103,6 +103,28 @@ export interface MemoryRecordInput {
   /** Required when memoryType === "REJECTED_HYPOTHESIS" — enforced by the write gate. */
   rejectionReason?: string;
 
+  /**
+   * What would overturn this negative. Required for NEGATIVE_EVIDENCE and
+   * REJECTED_HYPOTHESIS, enforced by the write gate.
+   *
+   * `rejectionReason` says why something was dropped. That is backward-looking
+   * and, on its own, a dead end: a later run recalls "this was tried and it
+   * failed" with no way to tell whether it is still true. The field that makes
+   * a negative actionable is the forward-looking one.
+   *
+   * The asymmetry that prompted this: AAMR publishes `reopen_condition` on its
+   * DO_NOT_REDISCOVER entries and our bridge has read it since 2026-08-24
+   * (aamr-contract-reader.ts, bridge-intake.ts) — we consumed the concept from
+   * a partner project for days without producing it ourselves.
+   *
+   * Must be mechanically checkable, not an LLM's paraphrase. See
+   * `reopenConditionForRefutation` in pipeline-bridge.ts: it is derived from
+   * the source and evidence class the refutation actually rests on, so a later
+   * run can evaluate it against retrieved documents rather than re-reading
+   * prose.
+   */
+  reopenCondition?: string;
+
   /** Required when memoryType === "AAMR_VALID_RESULT" — enforced by the write gate, so an AAMR result can only enter memory via an explicit, documented import, never automatically. */
   provenance?: string;
 

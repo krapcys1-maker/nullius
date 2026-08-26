@@ -55,6 +55,7 @@
  * fire-and-forget, self-guarding shape.
  */
 import { createHash } from "node:crypto";
+import type { EpistemicStatus } from "./types";
 import { prisma } from "@/lib/db/prisma";
 import { getResearchMemoryProvider, safeRecall, safeRetain } from "./index";
 import { env } from "@/lib/utils/env";
@@ -157,7 +158,13 @@ export async function getPriorMemoryContext(runId: string): Promise<string | nul
   return row?.contextText ?? null;
 }
 
-function formatPriorContext(items: RecallResultItem[], tokenBudget: number): string {
+/**
+ * Exported for tests. This is the block a model actually reads, and until now
+ * nothing asserted what it contains — a field can be stored correctly, recalled
+ * correctly, and still never reach the prompt, which is indistinguishable from
+ * not having it.
+ */
+export function formatPriorContext(items: RecallResultItem[], tokenBudget: number): string {
   const byType = (types: string[]) => items.filter((i) => types.includes(i.record.memoryType));
   const verified = byType(["VERIFIED_EVIDENCE"]);
   const negative = byType(["NEGATIVE_EVIDENCE"]);
@@ -170,10 +177,27 @@ function formatPriorContext(items: RecallResultItem[], tokenBudget: number): str
   const section = (title: string, list: RecallResultItem[]) =>
     list.length === 0 ? null : `${title}:\n` + list.map((i) => `- ${i.record.content}`).join("\n");
 
+  /**
+   * Negatives render their reopen condition inline. A field that is stored and
+   * never shown is the same as not having it: the model reads this block, not
+   * the metadata, and "this failed" without "and here is what would change
+   * that" is the dead end the field exists to prevent.
+   */
+  const negativeSection = (title: string, list: RecallResultItem[]) =>
+    list.length === 0
+      ? null
+      : `${title}:\n` +
+        list
+          .map((i) => {
+            const reopen = (i.record as { reopenCondition?: string }).reopenCondition?.trim();
+            return reopen ? `- ${i.record.content}\n  REOPEN IF: ${reopen}` : `- ${i.record.content}`;
+          })
+          .join("\n");
+
   const parts = [
     PRIOR_CONTEXT_LABEL,
     section("PRIOR VERIFIED RESEARCH MEMORY", verified),
-    section("PRIOR NEGATIVE RESULTS", negative),
+    negativeSection("PRIOR NEGATIVE RESULTS", negative),
     section("PRIOR HYPOTHESES", hypotheses),
     section("OPEN QUESTIONS", openQuestions),
     other.length ? section("OTHER PRIOR CONTEXT", other) : null,
@@ -188,6 +212,33 @@ function formatPriorContext(items: RecallResultItem[], tokenBudget: number): str
     joined = joined.slice(0, charBudget) + "\n...(truncated to fit context token budget)";
   }
   return joined;
+}
+
+/**
+ * What would overturn a refutation, derived from what the refutation rests on.
+ *
+ * Deliberately not generated. An LLM asked "what would change your mind?"
+ * produces fluent prose that is itself only HYPOTHESIS-class, and storing that
+ * next to a measured negative would put an unverified sentence in the field a
+ * later run trusts to decide whether to look again. This is a template over two
+ * facts already established at this point: the class of the refuting source and
+ * its identifier. A later run can evaluate it against retrieved documents.
+ *
+ * The rung matters. A negative resting on a README is overturned by any code or
+ * measurement; a negative resting on a benchmark number needs another
+ * measurement, not a blog post. That ordering is the evidence ladder read
+ * backwards.
+ */
+function reopenConditionForRefutation(
+  refutingClass: EpistemicStatus,
+  source: { url?: string | null; doi?: string | null; pmid?: string | null } | null | undefined,
+): string {
+  const id = source?.doi ? `doi:${source.doi}` : source?.pmid ? `pmid:${source.pmid}` : (source?.url ?? "an uncited source");
+  const needed =
+    refutingClass === "REPO_CLAIM"
+      ? "a code-level or measured source supporting the claim (CODE_VERIFIED or EXTERNAL_MEASURED), since this negative rests only on a repository describing itself"
+      : "a source at PAPER_CLAIM or above that supports the claim, or a measurement contradicting the cited one";
+  return `Reopen if ${needed}. This negative rests on ${id} (${refutingClass}).`;
 }
 
 const FINAL_HYPOTHESIS_STATUSES = ["debated", "evolved", "selected"];
@@ -264,21 +315,40 @@ export function buildRunOutputRecords(input: RetainRunOutputsInput): MemoryRecor
     // and would flood the bank — 113 of 214 evidence rows have no source.
     if (isUnverified && !hasSource) continue;
 
+    // The same rule, applied to the other side. A refutation with no source is
+    // not a refutation — it is the model asserting that something is false. It
+    // used to become NEGATIVE_EVIDENCE carrying epistemicStatus HYPOTHESIS,
+    // i.e. memory would tell a later run "a source argues against this" while
+    // recording that no source exists. `unsupported` was fixed here months
+    // earlier and `contradicts` was left as it was, because the whole history
+    // then held zero `contradicts` rows and the branch never fired. An
+    // unreachable path is not a correct path.
+    const refutedBySource = isRefuted && hasSource;
+    const negativeClass: EpistemicStatus = !hasSource ? "HYPOTHESIS" : isRepo ? "REPO_CLAIM" : "PAPER_CLAIM";
+
     records.push({
       // A claim we looked for and could not support is an open question, not a
       // refutation. Only a source arguing against it earns NEGATIVE_EVIDENCE.
-      memoryType: isPositive ? "VERIFIED_EVIDENCE" : isRefuted ? "NEGATIVE_EVIDENCE" : "OPEN_QUESTION",
-      content: isUnverified ? `Asserted but unverified against the sources searched: ${e.claim}` : e.claim,
+      memoryType: isPositive ? "VERIFIED_EVIDENCE" : refutedBySource ? "NEGATIVE_EVIDENCE" : "OPEN_QUESTION",
+      content: isUnverified
+        ? `Asserted but unverified against the sources searched: ${e.claim}`
+        : isRefuted && !hasSource
+          ? `Asserted to be false, but no source was cited for the refutation: ${e.claim}`
+          : e.claim,
       sourceType: isRepo ? "REPOSITORY" : "PAPER",
       sourceId: e.source?.doi ?? e.source?.pmid ?? undefined,
       sourceUrl: e.source?.url ?? undefined,
       runId: input.runId,
+      // Only the rows that actually became negatives need one, and only those
+      // rows can produce an honest one — it is derived from the source the
+      // refutation rests on, never generated.
+      reopenCondition: refutedBySource ? reopenConditionForRefutation(negativeClass, e.source) : undefined,
       // Do not claim paper-level provenance for something no paper backs. A
       // repository describing itself is REPO_CLAIM — validation run #4 stored
       // "INITE Brain provides bitemporal graph storage", sourced from a GitHub
       // README, as PAPER_CLAIM, while the same run's claim ledger correctly
       // called it REPO_CLAIM. One system, two answers for one claim.
-      epistemicStatus: !hasSource ? "HYPOTHESIS" : isRepo ? "REPO_CLAIM" : "PAPER_CLAIM",
+      epistemicStatus: negativeClass,
     });
   }
 

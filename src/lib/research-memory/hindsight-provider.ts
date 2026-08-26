@@ -93,6 +93,8 @@ export interface CanonicalRecordRow {
   evidenceStatus: string | null;
   verificationStatus: string | null;
   provenance: string | null;
+  rejectionReason: string | null;
+  reopenCondition: string | null;
   confidence: number | null;
   supersedes: string | null;
   supersededBy: string | null;
@@ -367,6 +369,10 @@ export class HindsightResearchMemoryProvider implements ResearchMemoryProvider {
       ["epistemicStatus", record.epistemicStatus],
       ["confidence", record.confidence],
       ["rejectionReason", record.rejectionReason],
+      // Persisted alongside rejectionReason, not merged into it: a later run
+      // reads why a thing was dropped and what would bring it back as separate
+      // facts, and a single field would let one stand in for the other.
+      ["reopenCondition", record.reopenCondition],
       ["provenance", record.provenance],
       ["supersedes", record.supersedes],
     ];
@@ -404,6 +410,8 @@ export class HindsightResearchMemoryProvider implements ResearchMemoryProvider {
         evidenceStatus: record.evidenceStatus ?? null,
         verificationStatus: record.verificationStatus ?? null,
         provenance: record.provenance ?? null,
+        rejectionReason: record.rejectionReason ?? null,
+        reopenCondition: record.reopenCondition ?? null,
         confidence: record.confidence ?? null,
         supersedes: record.supersedes ?? null,
         // supersededBy deliberately omitted: never set at write time by the
@@ -529,6 +537,8 @@ function toRecallItem(raw: unknown, canonical: CanonicalRecordRow): RecallResult
     epistemicStatus: (canonical.epistemicStatus ?? undefined) as MemoryRecord["epistemicStatus"],
     confidence: canonical.confidence ?? undefined,
     provenance: canonical.provenance ?? undefined,
+    rejectionReason: canonical.rejectionReason ?? undefined,
+    reopenCondition: canonical.reopenCondition ?? undefined,
     supersedes: canonical.supersedes ?? undefined,
     tags,
   };
