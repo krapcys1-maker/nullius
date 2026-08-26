@@ -1,0 +1,232 @@
+/**
+ * Mechanism vocabulary — the terms that describe *how a system works*, as
+ * distinct from the terms that describe *what we were asked to do*.
+ *
+ * Validation run #3 (cmt8rlp5u, 2026-08-25) established why this distinction
+ * needs its own module. Code inspection derived its search terms with
+ * `extractTopicTerms(normalizedGoal, 6)` and got:
+ *
+ *     ["failure", "exactly", "loss", "remedy", "temporal", "evidence"]
+ *
+ * Those are the highest-frequency words of a *task description* ("identify
+ * systems that address exactly one of three failure modes ... with measured
+ * evidence"). Searching source code for them granted CODE_VERIFIED to a
+ * literature-search engine because a C++ file contained the word "exactly".
+ *
+ * The same root pattern produced a second bug in the same run: the completion
+ * assessor's `missingWork` was carried through as literature queries, and
+ * process items like "Assign explicit evidence class for each candidate"
+ * were issued as searches — which is what retrieved a cardiology paper about
+ * selecting candidates for heart-failure therapy.
+ *
+ * So: one module, two exports. `deriveMechanismTerms` says what vocabulary is
+ * legitimate to search *with*; `isProcessWork` says what text is not a
+ * knowledge gap and must never become a query.
+ */
+
+/**
+ * Words that describe the research process, evidence bookkeeping, or the
+ * shape of the assignment. None of them is a mechanism, and all of them occur
+ * freely in ordinary source code and paper titles, so matching on them carries
+ * no information.
+ */
+const META_WORDS = new Set([
+  // assignment / task framing
+  "failure", "failures", "mode", "modes", "exactly", "candidate", "candidates",
+  "select", "selection", "identify", "target", "targeting", "remedy", "remedies",
+  "solution", "solutions", "approach", "existing", "prior", "art", "final",
+  // evidence bookkeeping
+  "evidence", "verified", "verify", "verification", "measured", "measurement",
+  "claim", "claims", "class", "classes", "confirm", "assign", "justified",
+  "criteria", "criterion", "exclusion", "source", "sources", "retrieved",
+  "benchmark", "benchmarks", "report", "reporting",
+  // generic outcome words
+  "loss", "problem", "issue", "improve", "improvement", "better", "worse",
+  "result", "results", "effect", "effects", "impact",
+]);
+
+/** Phrases that mark a statement as process work rather than a knowledge gap. */
+const PROCESS_MARKERS = [
+  /\bselect\s+(at\s+most|up\s+to|\d)/i,
+  /\bassign\b.*\b(class|score|rating)/i,
+  /\bconfirm\b/i,
+  /\bverify\s+(exclusion|that|all|each)/i,
+  /\bensure\b/i,
+  /\bdocument\b.*\b(finding|result)/i,
+  /\bproduce\b.*\breport\b/i,
+  /\breview\b.*\b(above|previous|prior)\b/i,
+  /\bfor\s+each\s+candidate\b/i,
+  /\bwere\s+queried\b/i,
+  // Added after validation run #4, which issued all four of these as searches.
+  /\bproduce\s+a\s+final\b/i,
+  /\bdocument\s+screening\b/i,
+  /\bexclude\s+candidates\b/i,
+  /\bresolve\s+(near-)?duplicate/i,
+  /\bprovide\s+(measured|evidence|verification|code-level)/i,
+  /\bconsolidat(e|ed|ing)\b.*\b(candidate|famil|duplicate)/i,
+];
+
+/**
+ * Above this length a "query" is an instruction, not a question.
+ *
+ * A structural backstop for the wording-based markers above, which will
+ * always lag the ways a model can phrase an instruction. Validation run #4
+ * issued "Document screening against every forbidden design and exclude
+ * candidates relying on fine-tuning, hidden activations, provider-side
+ * training, direct weight updates, inline temporal instruction in extraction
+ * prompts, single-shot HyDE, or..." as a literature query. GitHub rejected it
+ * with HTTP 422 ("The search is longer than 256 characters") and that
+ * retrieval pass returned no repositories at all — so the leak cost real
+ * coverage, not just a wasted call.
+ *
+ * 200 leaves headroom under GitHub's 256-character ceiling once the keyword
+ * form and provider-specific prefixes are added.
+ */
+const MAX_QUERY_CHARS = 200;
+
+/**
+ * True when `text` describes work the pipeline must *do*, not information it
+ * must *find*. Such text must never be turned into a retrieval query: it
+ * matches on process vocabulary and pulls in unrelated domains.
+ */
+export function isProcessWork(text: string): boolean {
+  const t = text.trim();
+  if (!t) return true;
+  if (t.length > MAX_QUERY_CHARS) return true;
+  return PROCESS_MARKERS.some((re) => re.test(t));
+}
+
+/**
+ * Words that are perfectly good *inside* a mechanism phrase but carry almost
+ * no evidence on their own, because they occur in essentially any software
+ * repository — and especially in any repository about memory or retrieval.
+ *
+ * Found by inspecting what deriveMechanismTerms actually produced from run
+ * #3's plan rather than by assuming the meta-word filter was enough: the
+ * standalone term list contained "memory", "time", "graph", "level", "rank"
+ * and even "versus" (a connector from "turn-level versus session-level").
+ * Two of those co-occurring in one file would have cleared the >=2-distinct
+ * bar, which is the same defect as before wearing better clothes.
+ */
+const GENERIC_DOMAIN_WORDS = new Set([
+  "memory", "time", "times", "graph", "graphs", "level", "levels", "versus",
+  "rank", "ranking", "score", "scores", "agent", "agents", "fact", "facts",
+  "knowledge", "retrieval", "retrieve", "conversation", "conversational",
+  "session", "sessions", "context", "query", "queries", "search", "index",
+  "store", "storage", "state", "data", "model", "models", "system", "systems",
+  "node", "nodes", "edge", "edges", "value", "values", "field", "fields",
+  "type", "types", "event", "events", "role", "roles", "turn", "turns",
+  "content", "text", "document", "documents", "record", "records",
+]);
+
+/** A term is mechanistic if it survives the meta-word filter. */
+function isMechanistic(word: string): boolean {
+  const w = word.toLowerCase();
+  return w.length > 2 && !META_WORDS.has(w);
+}
+
+/**
+ * A term strong enough to count toward CODE_VERIFIED on its own merits.
+ * Stricter than isMechanistic(): it must also be distinctive, not merely
+ * non-meta, and long enough that it is unlikely to collide incidentally.
+ */
+export function isDistinctiveTerm(word: string): boolean {
+  const w = word.toLowerCase();
+  return w.length >= 5 && isMechanistic(w) && !GENERIC_DOMAIN_WORDS.has(w);
+}
+
+/**
+ * A multi-word phrase carries far more evidential weight than a single word:
+ * "personalized pagerank" appearing in source is meaningful, "temporal" is
+ * not. Phrases are kept only when at least two of their words are mechanistic.
+ */
+export function isMechanisticPhrase(phrase: string): boolean {
+  const words = phrase.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return words.filter(isMechanistic).length >= 2;
+}
+
+export interface MechanismVocabulary {
+  /** Multi-word mechanism phrases — strong evidence when matched. */
+  phrases: string[];
+  /** Single mechanistic words — weak evidence; several are needed. */
+  terms: string[];
+}
+
+/**
+ * Builds the vocabulary a code inspection may search for.
+ *
+ * Sources, in order of trustworthiness:
+ *  1. the run's retrieval plan queries — these are already mechanism-shaped
+ *     ("spreading activation memory retrieval", "bitemporal knowledge graph"),
+ *     because they were written to search literature for mechanisms;
+ *  2. the mechanism text of the hypotheses actually under verification.
+ *
+ * The normalized goal is deliberately NOT a source. It is a task description,
+ * and using it is precisely the defect this module exists to prevent.
+ */
+export function deriveMechanismTerms(
+  planQueries: string[],
+  hypothesisMechanisms: string[],
+  maxPhrases = 12,
+): MechanismVocabulary {
+  const phrases: string[] = [];
+  const seenPhrase = new Set<string>();
+  for (const raw of [...planQueries, ...hypothesisMechanisms]) {
+    for (const candidate of splitIntoPhrases(raw)) {
+      const key = candidate.toLowerCase();
+      if (seenPhrase.has(key) || !isMechanisticPhrase(candidate)) continue;
+      seenPhrase.add(key);
+      phrases.push(candidate);
+      if (phrases.length >= maxPhrases) break;
+    }
+    if (phrases.length >= maxPhrases) break;
+  }
+
+  // Only DISTINCTIVE words become standalone search terms. A phrase may
+  // legitimately contain "memory" or "time"; those words matching a source
+  // file on their own establish nothing.
+  const terms: string[] = [];
+  const seenTerm = new Set<string>();
+  for (const p of phrases) {
+    for (const w of p.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)) {
+      if (!isDistinctiveTerm(w) || seenTerm.has(w)) continue;
+      seenTerm.add(w);
+      terms.push(w);
+    }
+  }
+
+  return { phrases, terms };
+}
+
+/**
+ * Plan queries are already short. Hypothesis mechanism text is prose, so it is
+ * split on clause boundaries and only reasonably short fragments are kept —
+ * a whole sentence is not a searchable phrase.
+ */
+function splitIntoPhrases(text: string): string[] {
+  const fragments = text
+    .split(/[.;,()\n]|\b(?:that|which|so|because|rather than|instead of)\b/i)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const out: string[] = [];
+  for (const frag of fragments) {
+    const words = frag.split(/\s+/).filter(Boolean);
+    if (words.length >= 2 && words.length <= 6) {
+      out.push(frag);
+      continue;
+    }
+    // Longer prose ("Runs approximate personalized pagerank over an entity
+    // graph to obtain multiple anchors") contains the phrase we want but is
+    // not itself searchable. Slide a window over it and let the mechanistic
+    // filter pick out the real terms — clause-splitting alone silently
+    // discarded every hypothesis mechanism, which is prose by construction.
+    for (let n = 3; n >= 2; n--) {
+      for (let i = 0; i + n <= words.length; i++) {
+        const gram = words.slice(i, i + n).join(" ");
+        if (isMechanisticPhrase(gram)) out.push(gram);
+      }
+    }
+  }
+  return out;
+}

@@ -1,0 +1,330 @@
+import { prisma } from "@/lib/db/prisma";
+import { DEFAULT_SOURCE_CONFIG, type SourceId } from "@/lib/sources";
+
+/**
+ * Source coverage: makes "where we looked" first-class data.
+ *
+ * Root cause of the 2026-08-25 incident (see
+ * docs/postmortems/2026-08-25-incomplete-source-coverage.md): retrieval
+ * completeness was a bare count of completed LiteratureRetrievalAgent tasks,
+ * and required evidence classes existed only as free text inside a prompt.
+ * Nothing connected "this request needs CODE_VERIFIED evidence" to "we must
+ * therefore search a code host", and nothing could observe that a provider was
+ * never queried. A run consequently rejected every hypothesis for lacking
+ * CODE_VERIFIED evidence without ever searching for code.
+ *
+ * Every layer that could have caught it was blind the same way: the system
+ * tracked what it *found*, never where it *looked*.
+ */
+
+/**
+ * Evidence classes, strongest first. Mirrors the vocabulary AAMR's handoff
+ * protocol uses; ordering matters for `strongestClass()`.
+ */
+export const EVIDENCE_CLASSES = [
+  "REPO_ARTIFACT_VERIFIED",
+  "CODE_VERIFIED",
+  "EXTERNAL_MEASURED",
+  "REPO_CLAIM",
+  "PAPER_CLAIM",
+  "INFERENCE",
+  "HYPOTHESIS",
+] as const;
+
+export type EvidenceClass = (typeof EVIDENCE_CLASSES)[number];
+
+/**
+ * Which providers are *capable* of producing each evidence class.
+ *
+ * This is the link that did not exist before: a required evidence class now
+ * mechanically implies a set of providers that must be searched. A literature
+ * index cannot yield CODE_VERIFIED evidence no matter how many papers it
+ * returns, so requiring that class must force a code host into the plan.
+ *
+ * Classes below REPO_CLAIM are deliberately absent: INFERENCE and HYPOTHESIS
+ * are reasoning outputs, not retrieval outputs, so no provider can supply them
+ * and requiring them implies no coverage obligation.
+ */
+export const EVIDENCE_CLASS_PROVIDERS: Record<EvidenceClass, SourceId[]> = {
+  REPO_ARTIFACT_VERIFIED: ["github"],
+  CODE_VERIFIED: ["github"],
+  EXTERNAL_MEASURED: ["pubmed", "openalex", "crossref"],
+  REPO_CLAIM: ["github"],
+  PAPER_CLAIM: ["pubmed", "openalex", "crossref"],
+  INFERENCE: [],
+  HYPOTHESIS: [],
+};
+
+/**
+ * Retrieval-depth steps, weakest first. Kept distinct so a repo that was merely
+ * *found* can never be reported at the same strength as one whose code was
+ * actually read: finding a repository, reading its README, inspecting its code,
+ * locating a benchmark, and reproducing it locally are five different claims.
+ */
+export const ARTIFACT_DEPTHS = [
+  "REPO_FOUND",
+  "README_READ",
+  "CODE_INSPECTED",
+  "BENCHMARK_FOUND",
+  "LOCALLY_REPRODUCED",
+] as const;
+
+export type ArtifactDepth = (typeof ARTIFACT_DEPTHS)[number];
+
+/**
+ * The maximum evidence class each retrieval depth can justify on its own.
+ *
+ * A repository existing, and its README describing what it does, are the
+ * repository's own claims about itself — REPO_CLAIM, never CODE_VERIFIED.
+ * Popularity signals (stars, forks, watchers) are deliberately not inputs here:
+ * adoption is not evidence of a mechanism working.
+ */
+export const DEPTH_EVIDENCE_CEILING: Record<ArtifactDepth, EvidenceClass> = {
+  REPO_FOUND: "REPO_CLAIM",
+  README_READ: "REPO_CLAIM",
+  CODE_INSPECTED: "CODE_VERIFIED",
+  BENCHMARK_FOUND: "EXTERNAL_MEASURED",
+  LOCALLY_REPRODUCED: "REPO_ARTIFACT_VERIFIED",
+};
+
+/**
+ * Below this many characters, a source's stored text cannot support a claim
+ * about what the work actually found. A one-line description is a label, not
+ * content.
+ */
+const MIN_READABLE_CONTENT_CHARS = 120;
+
+/** True when we hold enough of a source's own text to check a claim against it. */
+export function hasReadableContent(source: { abstract?: string | null }): boolean {
+  return (source.abstract ?? "").trim().length >= MIN_READABLE_CONTENT_CHARS;
+}
+
+/**
+ * The strongest evidence class a source can justify given what we actually
+ * stored of it.
+ *
+ * The 2026-08-25 validation run classified a paper as EXTERNAL_MEASURED with
+ * `abstract: null` — the pipeline held its title and nothing else, and inferred
+ * "reports multi-hop benchmark results" from the words in that title. The
+ * conclusion happened to be correct (the paper does report Recall@2 on HotpotQA
+ * and MuSiQue) but the pipeline had no way to know that, so it was right by
+ * luck. A title tells you a work exists and what its authors called it; that is
+ * a claim about the work, never a measured result.
+ */
+export function maxEvidenceClassForSource(source: {
+  abstract?: string | null;
+  sourceType?: string | null;
+}): EvidenceClass {
+  if (!hasReadableContent(source)) {
+    // Title-only. For a code host that is the repository's self-description;
+    // for a paper index it is the paper's own title. Both are claims.
+    return source.sourceType === "github" ? "REPO_CLAIM" : "PAPER_CLAIM";
+  }
+  // We hold the abstract/README text: still the source describing itself, so a
+  // measured result may be *reported* but has not been independently checked.
+  return source.sourceType === "github" ? "REPO_CLAIM" : "PAPER_CLAIM";
+}
+
+export function classRank(cls: EvidenceClass): number {
+  return EVIDENCE_CLASSES.indexOf(cls);
+}
+
+/** True when `actual` is at least as strong as `required` (lower rank = stronger). */
+export function meetsClass(actual: EvidenceClass, required: EvidenceClass): boolean {
+  return classRank(actual) <= classRank(required);
+}
+
+/** The strongest evidence class a given retrieval depth can justify. */
+export function ceilingForDepth(depth: ArtifactDepth): EvidenceClass {
+  return DEPTH_EVIDENCE_CEILING[depth];
+}
+
+export interface ProviderCoverage {
+  provider: SourceId;
+  required: boolean;
+  enabled: boolean;
+  attempted: boolean;
+  completed: boolean;
+  failed: boolean;
+  failureReason?: string;
+  documentsFound: number;
+  verifiedArtifacts: number;
+}
+
+/**
+ * One retrieval pass's own record of what it actually did, persisted into the
+ * LiteratureRetrievalAgent task's `output` JSON. Append-only by construction:
+ * each pass writes its own row, and coverage is the merge of all passes.
+ */
+export interface RetrievalPassRecord {
+  provider: SourceId;
+  attempted: boolean;
+  completed: boolean;
+  failed: boolean;
+  failureReason?: string;
+  documentsFound: number;
+  verifiedArtifacts?: number;
+}
+
+/**
+ * Reads required evidence classes off the run's `constraints`. Absent or
+ * malformed means "no class requirement", which imposes no coverage obligation
+ * beyond the run's own enabled providers.
+ */
+export function readRequiredEvidenceClasses(constraints: unknown): EvidenceClass[] {
+  const raw = (constraints as { requiredEvidenceClasses?: unknown } | null)?.requiredEvidenceClasses;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((c): c is EvidenceClass => EVIDENCE_CLASSES.includes(c as EvidenceClass));
+}
+
+/**
+ * The providers that must be searched to satisfy the required evidence classes.
+ * Union across classes: requiring both CODE_VERIFIED and EXTERNAL_MEASURED
+ * obliges searching both a code host and the literature indexes.
+ */
+export function planRequiredSources(requiredClasses: EvidenceClass[]): SourceId[] {
+  const out = new Set<SourceId>();
+  for (const cls of requiredClasses) {
+    for (const p of EVIDENCE_CLASS_PROVIDERS[cls] ?? []) out.add(p);
+  }
+  return [...out];
+}
+
+function isEnabled(sourceConfig: unknown, sid: SourceId): boolean {
+  const cfg = (sourceConfig as Record<string, { enabled?: boolean }> | null) ?? {};
+  return cfg?.[sid]?.enabled ?? DEFAULT_SOURCE_CONFIG[sid]?.enabled ?? false;
+}
+
+/**
+ * Merges every completed retrieval pass's own record into current per-provider
+ * coverage. A provider counts as covered only when some pass recorded it as
+ * genuinely completed — a pass that failed (rate limit, network, auth) leaves
+ * it uncovered, so a rate-limited provider can never be mistaken for one that
+ * legitimately found nothing.
+ */
+export async function getProviderCoverage(
+  runId: string,
+  requiredClasses: EvidenceClass[],
+  sourceConfig: unknown,
+): Promise<ProviderCoverage[]> {
+  const tasks = await prisma.agentTask.findMany({
+    where: { runId, agentName: "LiteratureRetrievalAgent" },
+    select: { output: true },
+    orderBy: { createdAt: "asc" },
+  });
+
+  const merged = new Map<SourceId, RetrievalPassRecord>();
+  for (const t of tasks) {
+    const records = (t.output as { providerCoverage?: RetrievalPassRecord[] } | null)?.providerCoverage;
+    if (!Array.isArray(records)) continue;
+    for (const r of records) {
+      if (!r || typeof r.provider !== "string") continue;
+      const prev = merged.get(r.provider);
+      merged.set(r.provider, {
+        provider: r.provider,
+        attempted: Boolean(prev?.attempted) || Boolean(r.attempted),
+        // Completion is sticky across passes: once a provider genuinely
+        // completed, a later failed pass doesn't un-cover it.
+        completed: Boolean(prev?.completed) || Boolean(r.completed),
+        failed: Boolean(r.failed) && !(prev?.completed || r.completed),
+        failureReason: r.failed ? r.failureReason : prev?.failureReason,
+        documentsFound: (prev?.documentsFound ?? 0) + (r.documentsFound ?? 0),
+        verifiedArtifacts: (prev?.verifiedArtifacts ?? 0) + (r.verifiedArtifacts ?? 0),
+      });
+    }
+  }
+
+  const required = new Set(planRequiredSources(requiredClasses));
+  const all = new Set<SourceId>([...required, ...merged.keys()]);
+
+  return [...all].map((sid) => {
+    const rec = merged.get(sid);
+    return {
+      provider: sid,
+      required: required.has(sid),
+      enabled: isEnabled(sourceConfig, sid),
+      attempted: Boolean(rec?.attempted),
+      completed: Boolean(rec?.completed),
+      failed: Boolean(rec?.failed),
+      failureReason: rec?.failureReason,
+      documentsFound: rec?.documentsFound ?? 0,
+      verifiedArtifacts: rec?.verifiedArtifacts ?? 0,
+    };
+  });
+}
+
+/**
+ * Verdict vocabulary. Before this existed, all of these rendered as
+ * indistinguishable prose in a free-text executive summary — which is how a
+ * coverage hole was reported as a research conclusion.
+ */
+export type CoverageVerdict =
+  | "COVERAGE_COMPLETE"
+  | "INCOMPLETE_SOURCE_COVERAGE"
+  | "RETRIEVAL_FAILED";
+
+export interface CoverageAssessment {
+  verdict: CoverageVerdict;
+  complete: boolean;
+  /** Required providers that were never successfully searched. */
+  missingProviders: SourceId[];
+  /** Required providers whose search errored (rate limit, network, auth). */
+  failedProviders: SourceId[];
+  requiredClasses: EvidenceClass[];
+  coverage: ProviderCoverage[];
+  /** Human-readable statement of the exact gap, for reports and handoffs. */
+  gapSummary: string;
+}
+
+export async function assessSourceCoverage(run: {
+  id: string;
+  constraints: unknown;
+  sourceConfig: unknown;
+}): Promise<CoverageAssessment> {
+  const requiredClasses = readRequiredEvidenceClasses(run.constraints);
+  const coverage = await getProviderCoverage(run.id, requiredClasses, run.sourceConfig);
+
+  const requiredEntries = coverage.filter((c) => c.required);
+  const missingProviders = requiredEntries.filter((c) => !c.completed && !c.failed).map((c) => c.provider);
+  const failedProviders = requiredEntries.filter((c) => c.failed).map((c) => c.provider);
+
+  const complete = missingProviders.length === 0 && failedProviders.length === 0;
+  const verdict: CoverageVerdict = complete
+    ? "COVERAGE_COMPLETE"
+    : failedProviders.length > 0 && missingProviders.length === 0
+      ? "RETRIEVAL_FAILED"
+      : "INCOMPLETE_SOURCE_COVERAGE";
+
+  const parts: string[] = [];
+  if (missingProviders.length > 0) {
+    parts.push(
+      `required provider(s) never searched: ${missingProviders.join(", ")} (needed for evidence class(es): ${requiredClasses.join(", ")})`,
+    );
+  }
+  if (failedProviders.length > 0) {
+    const detail = requiredEntries
+      .filter((c) => c.failed)
+      .map((c) => `${c.provider} (${c.failureReason ?? "unknown error"})`)
+      .join(", ");
+    parts.push(`required provider(s) failed: ${detail}`);
+  }
+
+  return {
+    verdict,
+    complete,
+    missingProviders,
+    failedProviders,
+    requiredClasses,
+    coverage,
+    gapSummary: parts.length > 0 ? parts.join("; ") : "all required sources were searched",
+  };
+}
+
+/**
+ * Providers that still need a retrieval pass: required, enabled, and not yet
+ * completed. Deliberately excludes already-completed providers so a resume
+ * runs only the missing work instead of re-paying for the whole corpus.
+ */
+export function providersNeedingRetrieval(coverage: ProviderCoverage[]): SourceId[] {
+  return coverage.filter((c) => c.required && c.enabled && !c.completed).map((c) => c.provider);
+}

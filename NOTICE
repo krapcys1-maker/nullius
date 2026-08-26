@@ -1,0 +1,78 @@
+nullius — attribution and provenance
+====================================
+
+This project is a derivative work. Being precise about what came from where
+is not paperwork here; it is the same discipline the project applies to
+research claims.
+
+
+Upstream work this is derived from
+----------------------------------
+
+  arnavbathla/ai-scientist
+  https://github.com/arnavbathla/ai-scientist
+  MIT License, Copyright (c) 2026 Arnav Bathla
+
+  Inherited: the multi-agent research pipeline and its agent roles
+  (initializer, literature retrieval, generation, reflection, proximity,
+  verification, ranking, evolution, completion assessment, meta-review), the
+  supervisor loop, the Next.js application shell, and the Prisma schema those
+  agents persist to.
+
+  The MIT license requires that copyright notice be preserved in all copies
+  and substantial portions of the software. It is preserved in LICENSE.
+
+
+Added in this project
+---------------------
+
+  - The evidence-class ladder and the gate that enforces it
+    (src/lib/agents/core/source-coverage.ts, src/lib/sources/code-inspection.ts,
+     src/lib/agents/core/mechanism-terms.ts)
+  - Code inspection: repository -> file -> symbol, with three outcomes that are
+    never collapsed (CODE_VERIFIED / CODE_NOT_VERIFIED / INSPECTION_FAILED)
+  - Source-coverage gating and the structured verdict vocabulary, so a
+    "no candidate exists" conclusion cannot be drawn from an unsearched source
+  - Staleness-driven re-verification and re-ranking
+    (src/lib/agents/core/evidence-freshness.ts)
+  - The inquiry loop: follow-up questions become real searches
+    (src/lib/agents/core/requested-queries.ts)
+  - The source-vs-source claim ledger (src/lib/agents/core/claim-ledger.ts)
+  - Persistent research memory with epistemic classes
+    (src/lib/research-memory/)
+  - Failure fingerprinting and circuit breaking
+    (src/lib/agents/core/circuit-breaker.ts)
+  - Budget enforcement: pre-dispatch cost estimation plus an independent
+    external guard (src/lib/agents/core/budget-reservation.ts,
+    scripts/cost-guard.ts)
+  - The DeepSeek provider and purpose-to-tier model routing
+
+
+Services and libraries used at runtime
+--------------------------------------
+
+These are dependencies, not derivative works — none of their code is
+redistributed here.
+
+  Hindsight — persistent semantic memory
+  https://github.com/vectorize-io/hindsight
+  MIT License
+  Run as a container (ghcr.io/vectorize-io/hindsight), reached over HTTP.
+
+  DeepSeek and Anthropic — model providers, reached over their APIs.
+
+  PostgreSQL, Redis, Prisma, BullMQ, Next.js, React, Vitest, Playwright —
+  see package.json for exact versions and their respective licenses.
+
+
+Data sources queried
+--------------------
+
+  OpenAlex   https://openalex.org        CC0 for the data
+  Crossref   https://www.crossref.org    open metadata
+  PubMed     https://pubmed.ncbi.nlm.nih.gov
+  GitHub     https://docs.github.com/rest
+
+  Each is queried through its public API under its own terms of use. Set
+  OPENALEX_EMAIL and NCBI_EMAIL to identify yourself politely, as those
+  services ask.

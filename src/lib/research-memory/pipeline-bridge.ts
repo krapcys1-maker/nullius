@@ -1,0 +1,357 @@
+/**
+ * The only place ResearchOS's actual agent pipeline touches research
+ * memory. Three entry points:
+ *  - ensureRunMemoryContext() — called once by InitializerAgent at run
+ *    start. Performs the recall and caches it; a no-op on any later call
+ *    for the same run (memory-integration fix C — recall must not repeat
+ *    on Initializer retries).
+ *  - getPriorMemoryContext() — called by GenerationAgent (and any future
+ *    consumer) to read the cached context directly, as its OWN reserved
+ *    prompt section — never through AgentMemory/buildContextBlock's
+ *    shared, size-ordered budget (memory-integration fix A). That shared
+ *    budget is what silently dropped the recalled block in pilot V2:
+ *    objective/plan/completion-criteria, same-or-higher priority and
+ *    always written first, consumed the whole budget before the recall
+ *    entry was ever reached — confirmed by reconstructing the exact
+ *    prompt state InitializerAgent's real run produced (see
+ *    docs/postmortems/2026-08-24-pilot-v2-memory.md §2).
+ *  - retainRunOutputs() — called once by MetaReviewAgent at run end.
+ *
+ * All three are no-ops when RESEARCH_MEMORY_ENABLED is false —
+ * getResearchMemoryProvider() returns null before any does network-capable
+ * work. Pilot V1b's config (memory off) is byte-for-byte unaffected by
+ * this module existing.
+ *
+ * No agent outside this file imports HindsightResearchMemoryProvider or
+ * ResearchMemoryProvider directly — this is the sole coupling point,
+ * exactly the abstraction boundary docs/RESEARCH_MEMORY_ARCHITECTURE.md
+ * describes.
+ *
+ * ensureRunMemoryContext() also fires (fire-and-forget, never awaited)
+ * Research Memory Lab's shadowCompareRecall() — see
+ * docs/memory-lab/SHADOW_MODE.md. A no-op unless SHADOW_MEMORY_B is
+ * explicitly set; guaranteed never to throw, never read for the actual
+ * context returned to any agent, and not part of the three entry points
+ * above (it observes, it never answers).
+ *
+ * retainRunOutputs() also fires (fire-and-forget, never awaited) exactly
+ * ONE of two Memory Lab hooks after each record Memory A successfully
+ * retains — see docs/memory-lab/ARCHITECTURE.md §Continuous sync:
+ *   - mirrorCanonicalRecordToB() (sync.ts) — $0, canonical facts only,
+ *     never calls Hindsight. Used when Hindsight-index sync is off
+ *     (the default even with MEMORY_LAB_ENABLED on).
+ *   - indexCanonicalRecordInB() (hindsight-sync.ts) — a real, billed
+ *     Hindsight retain() call, used only when
+ *     MEMORY_LAB_B_HINDSIGHT_INDEX_SYNC is ALSO explicitly set. This is
+ *     its own separate flag, not bundled into MEMORY_LAB_ENABLED, because
+ *     unlike everything else in this file it's an open-ended recurring
+ *     cost, not a bounded one-time or $0 operation.
+ * Both are guaranteed never to throw, and neither can affect
+ * `retained`/the record loop below.
+ *
+ * Both ensureRunMemoryContext() and retainRunOutputs() also fire
+ * SESSION_MEMORY_TRACE writes (recordRecallTrace()/recordRetainTrace(),
+ * docs/memory-lab/ARCHITECTURE.md §SESSION_MEMORY_TRACE) — same
+ * fire-and-forget, self-guarding shape.
+ */
+import { createHash } from "node:crypto";
+import { prisma } from "@/lib/db/prisma";
+import { getResearchMemoryProvider, safeRecall, safeRetain } from "./index";
+import { env } from "@/lib/utils/env";
+import { logger } from "@/lib/utils/logger";
+import { shadowCompareRecall } from "@/lib/memory-lab/shadow";
+import { mirrorCanonicalRecordToB } from "@/lib/memory-lab/sync";
+import { indexCanonicalRecordInB } from "@/lib/memory-lab/hindsight-sync";
+import { isHindsightIndexSyncEnabled } from "@/lib/memory-lab/config";
+import { recordRecallTrace, recordRetainTrace } from "@/lib/memory-lab/trace";
+import type { MemoryRecordInput, RecallResultItem } from "./types";
+
+const PRIOR_CONTEXT_LABEL =
+  "------------------------------\nPRIOR RESEARCH MEMORY\n------------------------------\n(recalled from persistent research memory across earlier runs — NOT freshly retrieved external evidence; weigh accordingly)";
+
+/**
+ * Fix C: recall-once-per-run. If a ResearchRunMemoryContext row already
+ * exists for this run, does nothing (InitializerAgent retried after a
+ * schema-validation failure, for example — the cached context from the
+ * first attempt is still valid, re-recalling would just waste a call and
+ * write a second AgentMemory-equivalent no one asked for). Otherwise
+ * performs the recall, formats it, and persists it for getPriorMemoryContext()
+ * to read. No-op (and no row written) when memory is disabled, nothing was
+ * recalled, or the recall failed.
+ */
+/**
+ * Hindsight's recall endpoint hard-rejects (HTTP 400) queries over 500
+ * tokens. Observed directly (2026-08-25, run cmt88rag60001p6crgu9coq5p): a
+ * ~2800-character researchGoal tokenized to 1091 tokens — roughly 2.6
+ * chars/token, denser than the 4-chars/token heuristic used elsewhere in
+ * this file for context-budget *estimates* (English-prose-shaped; recall
+ * queries can be dense, multilingual, jargon-heavy, so that ratio isn't a
+ * safe ceiling here). 1000 characters stays comfortably under 500 tokens
+ * even at that denser ratio. Truncates at the last whole word so the
+ * query stays readable rather than cut mid-word; does not attempt to
+ * preserve every topic in a long goal — a long-form goal should
+ * front-load its core intent for this reason.
+ */
+const MAX_RECALL_QUERY_CHARS = 1000;
+
+function buildRecallQuery(researchGoal: string): string {
+  if (researchGoal.length <= MAX_RECALL_QUERY_CHARS) return researchGoal;
+  const truncated = researchGoal.slice(0, MAX_RECALL_QUERY_CHARS);
+  const lastSpace = truncated.lastIndexOf(" ");
+  return lastSpace > 0 ? truncated.slice(0, lastSpace) : truncated;
+}
+
+export async function ensureRunMemoryContext(runId: string, researchGoal: string): Promise<void> {
+  const provider = getResearchMemoryProvider();
+  if (!provider) return;
+
+  const existing = await prisma.researchRunMemoryContext.findUnique({ where: { runId } });
+  if (existing) return; // fix C: already recalled for this run, reuse it
+
+  const limit = env().RESEARCH_MEMORY_RECALL_LIMIT;
+  const result = await safeRecall(provider, buildRecallQuery(researchGoal), { limit });
+
+  // Research Memory Lab shadow mode (docs/memory-lab/SHADOW_MODE.md) —
+  // fire-and-forget, never awaited, and shadowCompareRecall() itself
+  // guarantees it never throws. A no-op unless both MEMORY_LAB_ENABLED and
+  // SHADOW_MEMORY_B are set; does not read or affect `result`/`contextText`
+  // below, and runs even when Memory A's own recall was empty so a
+  // production dead-end doesn't hide what Memory B would have found.
+  void shadowCompareRecall({ runId, query: researchGoal, aResult: result }).catch(() => {});
+
+  // SESSION_MEMORY_TRACE (docs/memory-lab/ARCHITECTURE.md §SESSION_MEMORY_TRACE)
+  // — same fire-and-forget, self-guarding shape as the shadow call above,
+  // independent of it. Records even when `result` is empty, same reasoning
+  // as the shadow call.
+  void recordRecallTrace({ runId, query: researchGoal, aResult: result }).catch(() => {});
+
+  if (result.empty || result.items.length === 0) return;
+
+  const contextText = formatPriorContext(result.items, env().RESEARCH_MEMORY_CONTEXT_TOKEN_BUDGET);
+  const contextHash = createHash("sha256").update(contextText).digest("hex");
+  const tokenEstimate = Math.ceil(contextText.length / 4); // same heuristic as the truncation budget below
+
+  try {
+    await prisma.researchRunMemoryContext.create({
+      data: {
+        runId,
+        recordIds: result.items.map((i) => i.record.id),
+        contextText,
+        contextHash,
+        tokenEstimate,
+      },
+    });
+  } catch (err) {
+    // A duplicate-key error here means a concurrent call already won the
+    // race (two InitializerAgent attempts recalling near-simultaneously) —
+    // that's fine, the existing row is what getPriorMemoryContext() will
+    // read. Anything else is logged; either way, this must never throw and
+    // block InitializerAgent's own completion.
+    logger.warn({ err, runId }, "ensureRunMemoryContext: failed to persist recalled context");
+  }
+}
+
+/** Reads the context ensureRunMemoryContext() already cached for this run — never triggers a fresh recall itself. Null if none exists (memory disabled, nothing recalled, or not yet called for this run). */
+export async function getPriorMemoryContext(runId: string): Promise<string | null> {
+  const row = await prisma.researchRunMemoryContext.findUnique({ where: { runId } });
+  return row?.contextText ?? null;
+}
+
+function formatPriorContext(items: RecallResultItem[], tokenBudget: number): string {
+  const byType = (types: string[]) => items.filter((i) => types.includes(i.record.memoryType));
+  const verified = byType(["VERIFIED_EVIDENCE"]);
+  const negative = byType(["NEGATIVE_EVIDENCE"]);
+  const hypotheses = byType(["FINAL_HYPOTHESIS", "REJECTED_HYPOTHESIS"]);
+  const openQuestions = byType(["OPEN_QUESTION"]);
+  const other = items.filter(
+    (i) => !["VERIFIED_EVIDENCE", "NEGATIVE_EVIDENCE", "FINAL_HYPOTHESIS", "REJECTED_HYPOTHESIS", "OPEN_QUESTION"].includes(i.record.memoryType),
+  );
+
+  const section = (title: string, list: RecallResultItem[]) =>
+    list.length === 0 ? null : `${title}:\n` + list.map((i) => `- ${i.record.content}`).join("\n");
+
+  const parts = [
+    PRIOR_CONTEXT_LABEL,
+    section("PRIOR VERIFIED RESEARCH MEMORY", verified),
+    section("PRIOR NEGATIVE RESULTS", negative),
+    section("PRIOR HYPOTHESES", hypotheses),
+    section("OPEN QUESTIONS", openQuestions),
+    other.length ? section("OTHER PRIOR CONTEXT", other) : null,
+  ].filter((p): p is string => Boolean(p));
+
+  // Rough char-per-token heuristic (~4 chars/token) — a soft budget the
+  // caller reports usage against, not a hard provider-side limit (matches
+  // RecallOptions.tokenBudget's documented "caller truncates" contract).
+  const charBudget = tokenBudget * 4;
+  let joined = parts.join("\n\n");
+  if (joined.length > charBudget) {
+    joined = joined.slice(0, charBudget) + "\n...(truncated to fit context token budget)";
+  }
+  return joined;
+}
+
+const FINAL_HYPOTHESIS_STATUSES = ["debated", "evolved", "selected"];
+
+export interface RetainRunOutputsInput {
+  runId: string;
+  researchGoal: string;
+  reportSummary: string;
+  topHypotheses: {
+    id: string;
+    status: string;
+    title: string;
+    summary: string;
+    mechanism: string;
+  }[];
+  evidence: {
+    hypothesisId: string;
+    supportType: string;
+    claim: string;
+    source?: { title?: string | null; doi?: string | null; pmid?: string | null; url?: string | null } | null;
+  }[];
+  openQuestions: string[];
+}
+
+/**
+ * Pure record construction for retainRunOutputs() below — no side effects,
+ * no provider dependency. Split out so callers that need the exact record
+ * list itself (e.g. scripts/generate-s0-manifest.ts, which must describe
+ * precisely what a seed run attempted without re-deriving the same filter
+ * logic a second time and risking drift) can get it directly, instead of
+ * only the {attempted, retained} counts retainRunOutputs() returns.
+ */
+export function buildRunOutputRecords(input: RetainRunOutputsInput): MemoryRecordInput[] {
+  const records: MemoryRecordInput[] = [];
+
+  records.push({
+    memoryType: "RUN_SUMMARY",
+    content: input.reportSummary,
+    sourceType: "RESEARCHOS_RUN",
+    runId: input.runId,
+  });
+
+  for (const h of input.topHypotheses) {
+    if (!FINAL_HYPOTHESIS_STATUSES.includes(h.status)) continue;
+    records.push({
+      memoryType: "FINAL_HYPOTHESIS",
+      content: `${h.title}: ${h.summary} Mechanism: ${h.mechanism}`,
+      sourceType: "RESEARCHOS_RUN",
+      sourceId: h.id,
+      runId: input.runId,
+      epistemicStatus: "HYPOTHESIS",
+    });
+  }
+
+  for (const e of input.evidence) {
+    const isPositive = e.supportType === "supports";
+    const isRefuted = e.supportType === "contradicts";
+    const isUnverified = e.supportType === "unsupported";
+    if (!isPositive && !isRefuted && !isUnverified) continue; // "mixed"/"background" — no bucket
+
+    // "unsupported" means we found NO source backing the claim. "contradicts"
+    // means a source argues against it. Filing both as NEGATIVE_EVIDENCE told
+    // every future run that unrefuted ideas had already failed: across the
+    // whole history there are 111 `unsupported` rows and ZERO `contradicts`,
+    // so 100% of what memory offered as "PRIOR NEGATIVE RESULTS" was merely
+    // unverified. This is the same conflation of "we did not find it" with
+    // "it is not there" that the search and code-inspection paths already had
+    // — except memory carries it across runs, so it compounds.
+    const hasSource = Boolean(e.source?.url || e.source?.doi || e.source?.pmid);
+    const isRepo = /github\.com|gitlab\.com|bitbucket\.org/i.test(e.source?.url ?? "");
+
+    // An unverified claim with no source at all is the model restating its own
+    // invented mechanism detail. It has no informational value to a later run
+    // and would flood the bank — 113 of 214 evidence rows have no source.
+    if (isUnverified && !hasSource) continue;
+
+    records.push({
+      // A claim we looked for and could not support is an open question, not a
+      // refutation. Only a source arguing against it earns NEGATIVE_EVIDENCE.
+      memoryType: isPositive ? "VERIFIED_EVIDENCE" : isRefuted ? "NEGATIVE_EVIDENCE" : "OPEN_QUESTION",
+      content: isUnverified ? `Asserted but unverified against the sources searched: ${e.claim}` : e.claim,
+      sourceType: isRepo ? "REPOSITORY" : "PAPER",
+      sourceId: e.source?.doi ?? e.source?.pmid ?? undefined,
+      sourceUrl: e.source?.url ?? undefined,
+      runId: input.runId,
+      // Do not claim paper-level provenance for something no paper backs. A
+      // repository describing itself is REPO_CLAIM — validation run #4 stored
+      // "INITE Brain provides bitemporal graph storage", sourced from a GitHub
+      // README, as PAPER_CLAIM, while the same run's claim ledger correctly
+      // called it REPO_CLAIM. One system, two answers for one claim.
+      epistemicStatus: !hasSource ? "HYPOTHESIS" : isRepo ? "REPO_CLAIM" : "PAPER_CLAIM",
+    });
+  }
+
+  for (const q of input.openQuestions) {
+    records.push({
+      memoryType: "OPEN_QUESTION",
+      content: q,
+      sourceType: "RESEARCHOS_RUN",
+      runId: input.runId,
+    });
+  }
+
+  return records;
+}
+
+/**
+ * Retains a curated slice of this run's final output — only what the write
+ * gate already allows: the run summary, hypotheses that reached
+ * debated/evolved/selected status, evidence with an unambiguous support
+ * direction (supports/unsupported/contradicts — "mixed"/"background" rows
+ * are skipped rather than force-classified), and the report's own open
+ * questions. Never raw SourceDocuments, pre-verification Evidence, or
+ * generation drafts — those were never candidates here in the first place.
+ *
+ * Fails open (safeRetain) — a Hindsight outage at run-end never blocks
+ * finalization. No-op when memory is disabled.
+ */
+export async function retainRunOutputs(input: RetainRunOutputsInput): Promise<{ attempted: number; retained: number }> {
+  const provider = getResearchMemoryProvider();
+  if (!provider) return { attempted: 0, retained: 0 };
+
+  const records = buildRunOutputRecords(input);
+
+  let retained = 0;
+  const newCanonicalRecordIds: string[] = [];
+  for (const record of records) {
+    try {
+      const result = await safeRetain(provider, record);
+      if (result) {
+        retained++;
+        // Research Memory Lab continuous B-sync (docs/memory-lab/ARCHITECTURE.md
+        // §Continuous sync) — fire-and-forget, never awaited, and both
+        // functions independently guarantee they never throw. Runs after
+        // Memory A's real write already succeeded; cannot affect
+        // `retained`/the loop below. Exactly one of the two fires per
+        // record: the paid Hindsight-index sync when explicitly enabled
+        // (its own separate flag — see the module docblock), otherwise the
+        // $0 canonical-only mirror, matching this file's prior behavior.
+        if (isHindsightIndexSyncEnabled()) {
+          void indexCanonicalRecordInB(record).catch(() => {});
+        } else {
+          void mirrorCanonicalRecordToB(record).catch(() => {});
+        }
+        // On a fresh write (`deduped: false`), safeRetain()'s own `result.id`
+        // already equals computeDedupKey(record) — hindsight-provider.ts's
+        // retain() returns `{ id: dedupKey, deduped: false }` on that exact
+        // branch. Using it directly (an adversarial audit flagged an earlier
+        // version that recomputed the hash here) means this line adds zero
+        // extra work to Memory A's write path, gated or not — nothing new is
+        // computed at all, only an already-computed value is read.
+        if (!result.deduped) newCanonicalRecordIds.push(result.id);
+      }
+    } catch (err) {
+      // safeRetain only re-throws WriteGateError (a caller bug in the
+      // records built above, not a transient outage) — log and continue
+      // with the rest rather than losing every remaining record over one.
+      logger.warn({ err, memoryType: record.memoryType }, "retainRunOutputs: record rejected by write gate");
+    }
+  }
+
+  // SESSION_MEMORY_TRACE — fire-and-forget, self-guarding, same shape as
+  // every other Memory Lab hook in this file.
+  void recordRetainTrace({ runId: input.runId, newCanonicalRecordIds, attemptedCount: records.length, retainedCount: retained }).catch(() => {});
+
+  return { attempted: records.length, retained };
+}

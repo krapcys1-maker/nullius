@@ -1,0 +1,41 @@
+node_modules/
+.next/
+.turbo/
+dist/
+out/
+coverage/
+.DS_Store
+
+# env
+.env
+.env.*
+!.env.example
+
+# logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# editors
+.idea/
+.vscode/
+*.swp
+
+# prisma / db
+prisma/dev.db*
+*.sqlite
+
+# generated
+next-env.d.ts.bak
+tsconfig.tsbuildinfo
+
+# pdf output
+tmp/
+
+# Research Memory (Hindsight) — local persistent data, never committed
+data/hindsight/
+
+# Research bridge watcher — runtime cursor/event state, regenerated on startup
+data/research-bridge/

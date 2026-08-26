@@ -243,12 +243,26 @@ Public on purpose. See [Issues](../../issues).
 
 ---
 
-## Built on
+## Credit where it is due
 
-[`arnavbathla/ai-scientist`](https://github.com/arnavbathla/ai-scientist) (the
-multi-agent pipeline this started from) · DeepSeek / Anthropic · Hindsight (semantic
-memory) · BullMQ + Redis · Prisma + PostgreSQL · Next.js ·
-OpenAlex, Crossref, PubMed, GitHub
+This is a **derivative work** of
+[`arnavbathla/ai-scientist`](https://github.com/arnavbathla/ai-scientist) by Arnav
+Bathla (MIT). The multi-agent pipeline, the agent roles, the supervisor loop and the
+application shell come from there. Its copyright notice is preserved in
+[LICENSE](LICENSE), as MIT requires.
+
+What this project added on top — the evidence-class ladder and its gate, code
+inspection, source-coverage gating, staleness-driven re-verification, the inquiry
+loop, the claim ledger, persistent research memory, circuit breaking and budget
+enforcement — is listed file by file in [NOTICE](NOTICE).
+
+Memory is [Hindsight](https://github.com/vectorize-io/hindsight) by Vectorize (MIT),
+run as a container and reached over HTTP. Models come from DeepSeek or Anthropic.
+Sources are OpenAlex, Crossref, PubMed and GitHub, each under its own terms — set
+`OPENALEX_EMAIL` and `NCBI_EMAIL` to identify yourself, as those services ask.
+
+Also using: PostgreSQL · Redis · Prisma · BullMQ · Next.js · React · Vitest ·
+Playwright
 
 ## Contributing
 

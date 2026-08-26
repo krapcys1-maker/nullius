@@ -1,0 +1,137 @@
+/**
+ * DESTRUCTIVE. Deletes a Hindsight bank and rebuilds it from the ResearchOS
+ * database through the *fixed* classification.
+ *
+ * Why rebuild rather than patch: Hindsight exposes no per-memory DELETE, so
+ * mislabelled records cannot be removed in place. And they must be removed —
+ * 188 records in the production bank and 48 in the lab bank were written as
+ * NEGATIVE_EVIDENCE from `unsupported` verdicts, then recalled to every later
+ * run under the heading "PRIOR NEGATIVE RESULTS". Not merely noise: entries
+ * like "HippoRAG constructs an OpenIE knowledge graph from the agent's memory
+ * corpus" and "The implementation is code-verified in an open-source
+ * repository" are true positive statements presented to the system as things
+ * that had already failed. The database has never held one `contradicts` row,
+ * so every one of those records is inverted.
+ *
+ * The database is the source of truth; memory is derived from it. Replaying
+ * buildRunOutputRecords() — which now separates refuted from unverified —
+ * makes each bank exactly what the corrected code would have produced.
+ *
+ * Both banks are rebuilt from the same builder so production and the
+ * experimental lab bank stay identical in classification.
+ *
+ * Requires --execute. Refuses to run without a backup on disk.
+ *
+ * Usage: pnpm tsx scripts/memory-rebuild.ts <bankId> [--execute]
+ */
+import "dotenv/config";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { prisma } from "../src/lib/db/prisma";
+import { buildRunOutputRecords } from "../src/lib/research-memory/pipeline-bridge";
+import { HindsightResearchMemoryProvider } from "../src/lib/research-memory/hindsight-provider";
+import { WriteGateError } from "../src/lib/research-memory/write-gate";
+import { deleteBank, createOrUpdateBank } from "../src/lib/memory-lab/bank-admin";
+import type { MemoryRecordInput } from "../src/lib/research-memory/types";
+
+const BACKUP_DIR = "data/research-memory/backups";
+const BANK_NAMES: Record<string, string> = {
+  researchos: "researchos",
+  researchos_memlab_b0: "ResearchOS Memory Lab — B0",
+};
+
+async function collectRecords(): Promise<{ records: MemoryRecordInput[]; runs: number }> {
+  const runs = await prisma.researchRun.findMany({
+    where: { finalReports: { some: {} } },
+    orderBy: { createdAt: "asc" },
+    select: { id: true, researchGoal: true },
+  });
+
+  const all: MemoryRecordInput[] = [];
+  for (const run of runs) {
+    const report = await prisma.finalReport.findFirst({ where: { runId: run.id }, orderBy: { createdAt: "desc" } });
+    const j = (report?.json ?? {}) as { executiveSummary?: string; openQuestions?: string[] };
+    const topHyps = await prisma.hypothesis.findMany({
+      where: { runId: run.id, status: { in: ["debated", "evolved", "selected"] } },
+      select: { id: true, status: true, title: true, summary: true, mechanism: true },
+    });
+    const evidence = await prisma.evidence.findMany({
+      where: { runId: run.id },
+      select: {
+        hypothesisId: true, supportType: true, claim: true,
+        source: { select: { title: true, doi: true, pmid: true, url: true } },
+      },
+    });
+    all.push(
+      ...buildRunOutputRecords({
+        runId: run.id,
+        researchGoal: run.researchGoal,
+        reportSummary: j.executiveSummary ?? "(no executive summary recorded)",
+        topHypotheses: topHyps,
+        evidence: evidence.map((e) => ({
+          hypothesisId: e.hypothesisId, supportType: e.supportType, claim: e.claim, source: e.source ?? null,
+        })),
+        openQuestions: j.openQuestions ?? [],
+      }),
+    );
+  }
+  return { records: all, runs: runs.length };
+}
+
+async function main() {
+  const bankId = process.argv[2];
+  const execute = process.argv.includes("--execute");
+  if (!bankId) {
+    console.error("usage: pnpm tsx scripts/memory-rebuild.ts <bankId> [--execute]");
+    process.exit(1);
+  }
+  const backup = join(BACKUP_DIR, `${bankId}.json`);
+  if (!existsSync(backup)) {
+    console.error(`REFUSING: no backup at ${backup}. Run memory-backup-and-inventory.ts first.`);
+    process.exit(1);
+  }
+
+  const { records, runs } = await collectRecords();
+  const byType: Record<string, number> = {};
+  for (const r of records) byType[r.memoryType] = (byType[r.memoryType] ?? 0) + 1;
+
+  console.log(`bank: ${bankId}`);
+  console.log(`backup present: ${backup}`);
+  console.log(`source runs (with a final report): ${runs}`);
+  console.log(`records the corrected code produces: ${records.length}`);
+  console.log(`  by type: ${JSON.stringify(byType)}`);
+  console.log(`  NEGATIVE_EVIDENCE: ${byType.NEGATIVE_EVIDENCE ?? 0} (was 188 prod / 48 lab, all mislabelled)`);
+
+  if (!execute) {
+    console.log("\nDRY RUN — bank untouched. Re-run with --execute.");
+    await prisma.$disconnect();
+    return;
+  }
+
+  console.log("\ndeleting bank...");
+  await deleteBank(bankId);
+  await createOrUpdateBank(bankId, BANK_NAMES[bankId] ?? bankId);
+  console.log("bank recreated empty.");
+
+  const provider = new HindsightResearchMemoryProvider({ bankId });
+  let retained = 0;
+  let rejected = 0;
+  for (const rec of records) {
+    try {
+      await provider.retain(rec);
+      retained++;
+    } catch (err) {
+      if (err instanceof WriteGateError) rejected++;
+      else throw err;
+    }
+  }
+  console.log(`written: ${retained}, rejected by write gate: ${rejected}, of ${records.length}`);
+
+  await prisma.$disconnect();
+}
+
+main().catch(async (e) => {
+  console.error(e);
+  await prisma.$disconnect();
+  process.exit(1);
+});

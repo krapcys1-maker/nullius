@@ -1,0 +1,340 @@
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { inspectRepository, describeInspection } from "@/lib/sources/code-inspection";
+
+/**
+ * Code inspection turns REPO_CLAIM into CODE_VERIFIED by reading real files.
+ *
+ * The distinction these tests protect hardest: "we looked and found nothing"
+ * (CODE_NOT_VERIFIED) is not "no implementation exists", and neither is "we
+ * could not look" (INSPECTION_FAILED). Collapsing those is how a rate limit or
+ * a 404 turns into a false negative research result — the same conflation that
+ * let an unsearched provider read as "searched and found nothing" earlier.
+ *
+ * Verified live against real repositories before these were written:
+ * OSU-NLP-Group/HippoRAG yields src/hipporag/HippoRAG.py:2168 in `run_ppr`;
+ * the same repo searched for an absent term yields CODE_NOT_VERIFIED; a
+ * nonexistent repo yields INSPECTION_FAILED.
+ */
+
+afterEach(() => vi.unstubAllGlobals());
+
+function b64(s: string) {
+  return Buffer.from(s, "utf-8").toString("base64");
+}
+
+function mockGithub(opts: {
+  meta?: unknown;
+  tree?: unknown;
+  files?: Record<string, string>;
+  metaStatus?: number;
+  treeStatus?: number;
+}) {
+  return vi.fn(async (url: string) => {
+    const ok = (status: number, json: unknown) => ({ ok: status < 400, status, json: async () => json, text: async () => "err" });
+    if (/\/repos\/[^/]+\/[^/]+$/.test(url)) return ok(opts.metaStatus ?? 200, opts.meta ?? { default_branch: "main" });
+    if (url.includes("/git/trees/")) return ok(opts.treeStatus ?? 200, opts.tree ?? { tree: [] });
+    const m = url.match(/\/contents\/(.+?)\?/);
+    if (m) {
+      const path = decodeURI(m[1]);
+      const content = opts.files?.[path];
+      if (content == null) return ok(404, {});
+      return ok(200, { content: b64(content), encoding: "base64" });
+    }
+    return ok(404, {});
+  });
+}
+
+const TREE_WITH_SOURCE = {
+  tree: [
+    { type: "blob", path: "src/retrieval/graph.py", size: 900 },
+    { type: "blob", path: "README.md", size: 400 },
+    { type: "blob", path: "configs/default.yaml", size: 100 },
+    { type: "blob", path: "eval/run_benchmark.py", size: 300 },
+    { type: "blob", path: "results/scores.csv", size: 200 },
+  ],
+};
+
+describe("CODE_VERIFIED requires a real file and symbol", () => {
+  it("locates the implementing file, line and enclosing symbol", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: TREE_WITH_SOURCE,
+        files: {
+          "src/retrieval/graph.py": [
+            "import networkx as nx",
+            "",
+            "def run_ppr(graph, seeds):",
+            "    # personalized pagerank over the candidate graph",
+            "    return nx.pagerank(graph, personalization=seeds)",
+          ].join("\n"),
+          "eval/run_benchmark.py": "print('bench')",
+        },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_VERIFIED");
+    expect(r.matches.length).toBeGreaterThan(0);
+    expect(r.matches[0].file).toBe("src/retrieval/graph.py");
+    expect(r.matches[0].symbol).toBe("run_ppr");
+    expect(r.matches[0].line).toBeGreaterThan(0);
+    expect(r.matches[0].snippet).toContain("pagerank");
+  });
+
+  it("matches snake_case and camelCase spellings of a multi-word term", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/a.ts", size: 200 }] },
+        files: { "src/a.ts": "export function personalizedPageRank(g) { return g; }" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized page rank"], terms: [] });
+    expect(r.outcome).toBe("CODE_VERIFIED");
+    expect(r.matches[0].symbol).toBe("personalizedPageRank");
+  });
+
+  it("reaches BENCHMARK_FOUND only when evaluation AND result artifacts both exist", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: TREE_WITH_SOURCE,
+        files: { "src/retrieval/graph.py": "def f():\n    # personalized pagerank\n    pass" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+    expect(r.artifacts.evaluation.length).toBeGreaterThan(0);
+    expect(r.artifacts.results.length).toBeGreaterThan(0);
+    expect(r.depth).toBe("BENCHMARK_FOUND");
+  });
+
+  it("stays at CODE_INSPECTED when there is code but no evaluation/result artifacts", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/a.py", size: 200 }] },
+        files: { "src/a.py": "def f():\n    # personalized pagerank\n    pass" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+    expect(r.outcome).toBe("CODE_VERIFIED");
+    expect(r.depth).toBe("CODE_INSPECTED");
+  });
+});
+
+// [2026-08-25] Validation run #3 (cmt8rlp5u): `verified = matches.length > 0`
+// granted CODE_VERIFIED to huypham-0607/startorch — a literature search engine
+// — because cpp/src/retrieval/merge_inverted_blocks.cpp contained the word
+// "exactly". One incidental generic word is not evidence that a mechanism is
+// implemented. These pin the evidence bar itself, not the search engine.
+describe("the evidence bar for CODE_VERIFIED", () => {
+  it("refuses CODE_VERIFIED when only one generic single word matched", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/a.py", size: 200 }] },
+        // Contains the weak term but nothing mechanistic.
+        files: { "src/a.py": "def f():\n    # matches exactly one block\n    pass" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", {
+      phrases: ["personalized pagerank"],
+      terms: ["exactly"],
+    });
+
+    expect(r.matches.length).toBeGreaterThan(0); // it did match something...
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED"); // ...but that is not verification
+    expect(r.verdictReason).toContain("below the evidence bar");
+  });
+
+  it("accepts two distinct mechanism terms as sufficient", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/a.py", size: 300 }] },
+        files: { "src/a.py": "def f():\n    # bitemporal valid time\n    # transaction clock\n    pass" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", {
+      phrases: [],
+      terms: ["bitemporal", "transaction"],
+    });
+
+    expect(r.outcome).toBe("CODE_VERIFIED");
+    expect(r.verdictReason).toContain("distinct mechanism terms");
+  });
+
+  it("states why the verdict was reached, so the class can be audited later", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/a.py", size: 200 }] },
+        files: { "src/a.py": "def run():\n    # personalized pagerank here\n    pass" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_VERIFIED");
+    expect(r.verdictReason).toContain("personalized pagerank");
+    expect(r.verdictReason).toContain("src/a.py:");
+    // The provenance a reader needs to check the claim themselves.
+    expect(r.matches[0].matchedTerm).toBe("personalized pagerank");
+    expect(r.matches[0].snippet).toContain("pagerank");
+  });
+});
+
+// [2026-08-25] All three found by reading the post-V3 archaeology output
+// rather than trusting the repaired gate.
+describe("what a verdict cites, and what counts as a match", () => {
+  it("cites an implementation site rather than the first prose mention", async () => {
+    // Mirrors HippoRAG: a docstring bullet on an early line, the real call
+    // much later. The verdict must point at the code.
+    const body = [
+      "class Engine:",
+      "    def retrieve(self):",
+      '        """',
+      "        - Personalized PageRank based re-ranking",
+      '        """',
+      "        pass",
+      "",
+      "    def run_ppr(self, seeds):",
+      "        scores = self.graph.personalized_pagerank(reset_vertices=seeds)",
+      "        return scores",
+    ].join("\n");
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({ tree: { tree: [{ type: "blob", path: "src/a.py", size: 400 }] }, files: { "src/a.py": body } }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_VERIFIED");
+    expect(r.verdictReason).toContain("run_ppr");
+    expect(r.verdictReason).not.toContain("(in a comment");
+  });
+
+  it("says so when the only evidence is a prose mention", async () => {
+    const body = ["class Engine:", "    def retrieve(self):", "        # personalized pagerank based re-ranking", "        pass"].join("\n");
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({ tree: { tree: [{ type: "blob", path: "src/a.py", size: 200 }] }, files: { "src/a.py": body } }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+    expect(r.verdictReason).toContain("in a comment");
+  });
+
+  it("does not match a term inside a longer word", async () => {
+    // APPNP: "fusion" matched "confusion" in a docstring.
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/a.py", size: 200 }] },
+        files: { "src/a.py": "def f():\n    # to avoid confusion, note the subgraph\n    pass" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: [], terms: ["fusion", "spreading"] });
+    expect(r.matches).toEqual([]);
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+  });
+
+  it("opens implementation files before examples and landing pages", async () => {
+    // LangGraph: all 12 opened files were libs/cli/*-example scaffolding, so
+    // the real checkpoint implementation was never read and the run reported
+    // CODE_NOT_VERIFIED about its own file selection.
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: {
+          tree: [
+            { type: "blob", path: "examples/agent/graph.py", size: 200 },
+            { type: "blob", path: "docs/demo/tour.py", size: 200 },
+            { type: "blob", path: "brain-landing/components/BitemporalDemo.tsx", size: 200 },
+            { type: "blob", path: "libs/checkpoint/saver.py", size: 200 },
+          ],
+        },
+        // Every candidate returns content, so ordering — not fetch success —
+        // decides what gets read first. (An earlier version of this test only
+        // gave content to the implementation file, so it passed even with the
+        // ranking penalty removed.)
+        files: {
+          "examples/agent/graph.py": "def demo():\n    # valid time example\n    pass",
+          "docs/demo/tour.py": "def tour():\n    # valid time tour\n    pass",
+          "brain-landing/components/BitemporalDemo.tsx": "export function Demo() {\n  // valid time demo\n}",
+          "libs/checkpoint/saver.py": "def put(self):\n    scores = write(valid_time=t)\n    pass",
+        },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["valid time"], terms: [] });
+    // The implementation path must be read first; ordering decides what is seen.
+    expect(r.filesExamined[0]).toBe("libs/checkpoint/saver.py");
+    // And the verdict must cite the implementation, not one of the demos.
+    expect(r.verdictReason).toContain("libs/checkpoint/saver.py");
+  });
+});
+
+describe("not-found is never confused with could-not-look", () => {
+  it("returns CODE_NOT_VERIFIED — explicitly not proof of absence — when files were read but nothing matched", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/a.py", size: 200 }] },
+        files: { "src/a.py": "def unrelated():\n    return 1" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+    expect(r.filesExamined.length).toBeGreaterThan(0);
+    expect(describeInspection(r)).toContain("does not establish that no implementation exists");
+  });
+
+  it("returns INSPECTION_FAILED when the repo cannot be reached at all", async () => {
+    vi.stubGlobal("fetch", mockGithub({ metaStatus: 404 }));
+
+    const r = await inspectRepository("owner/missing", { phrases: [], terms: ["x"] });
+
+    expect(r.outcome).toBe("INSPECTION_FAILED");
+    expect(r.failureReason).toContain("404");
+    expect(r.matches).toEqual([]);
+  });
+
+  it("returns INSPECTION_FAILED, not CODE_NOT_VERIFIED, when no file could be fetched", async () => {
+    // A rate limit mid-inspection must never read as a negative result.
+    vi.stubGlobal("fetch", mockGithub({ tree: TREE_WITH_SOURCE, files: {} }));
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("INSPECTION_FAILED");
+    expect(r.filesExamined).toEqual([]);
+    expect(describeInspection(r)).toContain("nothing established either way");
+  });
+
+  it("refuses to search with no terms rather than reporting a vacuous negative", async () => {
+    vi.stubGlobal("fetch", mockGithub({ tree: TREE_WITH_SOURCE }));
+    const r = await inspectRepository("owner/repo", { phrases: [], terms: [] });
+    expect(r.outcome).toBe("INSPECTION_FAILED");
+    expect(r.failureReason).toContain("no mechanism terms");
+  });
+
+  it("records exactly what was searched, so a negative result is interpretable", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({ tree: { tree: [{ type: "blob", path: "src/a.py", size: 100 }] }, files: { "src/a.py": "pass" } }),
+    );
+    const r = await inspectRepository("owner/repo", { phrases: ["term one", "term two"], terms: [] });
+    expect(r.searchedTerms).toEqual(["term one", "term two"]);
+    expect(r.filesEnumerated).toBe(1);
+  });
+});

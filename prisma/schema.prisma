@@ -1,0 +1,1002 @@
+// ResearchOS — Prisma schema
+// All durable state for users, projects, runs, agent sessions, hypotheses,
+// evidence, debates, rankings, source documents, skills, run messages, and
+// model/tool calls.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// -----------------------------------------------------------------------------
+// Enums
+// -----------------------------------------------------------------------------
+
+enum RunStatus {
+  queued
+  running
+  paused
+  completed
+  completed_with_limit
+  failed
+  cancelled
+}
+
+enum SessionStatus {
+  active
+  paused
+  completed
+  failed
+  cancelled
+}
+
+enum TaskStatus {
+  pending
+  running
+  blocked
+  completed
+  failed
+  cancelled
+}
+
+enum MemoryType {
+  objective
+  plan
+  progress
+  finding
+  source_summary
+  hypothesis_summary
+  critique_summary
+  decision
+  blocker
+  user_instruction
+  final_summary
+}
+
+enum CheckpointType {
+  initialization
+  iteration
+  phase_transition
+  compaction
+  failure_recovery
+  completion
+  budget_limit
+}
+
+enum EvalType {
+  source_quality
+  hypothesis_quality
+  evidence_grounding
+  novelty
+  final_report_quality
+  end_to_end
+}
+
+enum SourceType {
+  pubmed
+  openalex
+  crossref
+  chembl
+  uniprot
+  alphafold
+  user_upload
+  web
+  github
+}
+
+enum HypothesisStatus {
+  generated
+  clustered
+  debated
+  evolved
+  selected
+  rejected
+}
+
+enum SupportType {
+  supports
+  contradicts
+  mixed
+  background
+  unsupported
+}
+
+enum SkillScope {
+  global
+  project
+}
+
+// -----------------------------------------------------------------------------
+// Auth / Users / Projects
+// -----------------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  projects Project[]
+  runs     ResearchRun[]
+  skills   Skill[]
+  messages RunMessage[]
+}
+
+model Project {
+  id          String   @id @default(cuid())
+  userId      String
+  title       String
+  description String?
+  domain      String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user   User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  runs   ResearchRun[]
+  skills Skill[]
+
+  @@index([userId, createdAt])
+}
+
+// -----------------------------------------------------------------------------
+// Skills library (reusable agent instructions, injected per-run)
+// -----------------------------------------------------------------------------
+
+model Skill {
+  id          String     @id @default(cuid())
+  userId      String
+  projectId   String?
+  name        String
+  description String     @db.Text
+  body        String     @db.Text
+  scope       SkillScope @default(global)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  user    User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  project Project?   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  runs    RunSkill[]
+
+  @@index([userId, scope])
+  @@index([projectId])
+}
+
+model RunSkill {
+  runId   String
+  skillId String
+  enabled Boolean @default(true)
+
+  run   ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  skill Skill       @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@id([runId, skillId])
+  @@index([runId])
+}
+
+// -----------------------------------------------------------------------------
+// Research Runs and Agent Sessions
+// -----------------------------------------------------------------------------
+
+model ResearchRun {
+  id                   String    @id @default(cuid())
+  projectId            String
+  userId               String
+  status               RunStatus @default(queued)
+  researchGoal         String
+  normalizedGoal       String?
+  domain               String?
+  constraints          Json      @default("{}")
+  sourceConfig         Json      @default("{}")
+  modelConfig          Json      @default("{}")
+  maxIterations        Int       @default(25)
+  maxRuntimeMinutes    Int       @default(180)
+  maxSources           Int       @default(100)
+  maxHypotheses        Int       @default(40)
+  maxModelCostUsd      Float?
+  disabledAgents       String[]  @default([])
+  skipCurrent          Boolean   @default(false)
+  completionConfidence Float?
+  error                String?
+  startedAt            DateTime?
+  completedAt          DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  sessions     AgentSession[]
+  tasks        AgentTask[]
+  memories     AgentMemory[]
+  checkpoints  AgentCheckpoint[]
+  events       AgentEvent[]
+  assessments  CompletionAssessment[]
+  evals        AgentEval[]
+  sourceDocs   SourceDocument[]
+  hypotheses   Hypothesis[]
+  evidence     Evidence[]
+  debates      DebateRound[]
+  rankings     Ranking[]
+  finalReports FinalReport[]
+  toolCalls    ToolCall[]
+  modelCalls   ModelCall[]
+  skills       RunSkill[]
+  messages     RunMessage[]
+
+  @@index([userId, createdAt])
+  @@index([projectId, createdAt])
+  @@index([status])
+}
+
+model AgentSession {
+  id              String        @id @default(cuid())
+  runId           String
+  status          SessionStatus @default(active)
+  currentPhase    String?
+  currentTaskId   String?
+  iterationCount  Int           @default(0)
+  maxIterations   Int           @default(25)
+  tokenBudgetUsed Int?
+  costBudgetUsed  Float?
+  startedAt       DateTime      @default(now())
+  lastHeartbeatAt DateTime      @default(now())
+  completedAt     DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  run         ResearchRun            @relation(fields: [runId], references: [id], onDelete: Cascade)
+  tasks       AgentTask[]
+  memories    AgentMemory[]
+  checkpoints AgentCheckpoint[]
+  events      AgentEvent[]
+  assessments CompletionAssessment[]
+  evals       AgentEval[]
+  debates     DebateRound[]
+  toolCalls   ToolCall[]
+  modelCalls  ModelCall[]
+
+  @@index([runId, createdAt])
+  @@index([status, lastHeartbeatAt])
+}
+
+model AgentTask {
+  id                   String     @id @default(cuid())
+  sessionId            String
+  runId                String
+  parentTaskId         String?
+  title                String
+  description          String
+  agentName            String
+  status               TaskStatus @default(pending)
+  priority             Int        @default(0)
+  input                Json       @default("{}")
+  output               Json?
+  completionCriteria   Json       @default("{}")
+  verificationCriteria Json       @default("{}")
+  verificationResult   Json?
+  failureReason        String?
+  failureKind          String?
+  failureFingerprint   String?
+  failureDiagnostics   Json?
+  startedAt            DateTime?
+  completedAt          DateTime?
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
+
+  session  AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  run      ResearchRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+  parent   AgentTask?   @relation("TaskParent", fields: [parentTaskId], references: [id], onDelete: SetNull)
+  children AgentTask[]  @relation("TaskParent")
+
+  events     AgentEvent[]
+  toolCalls  ToolCall[]
+  modelCalls ModelCall[]
+
+  @@index([sessionId, status])
+  @@index([runId, agentName])
+  @@index([runId, createdAt])
+}
+
+model AgentMemory {
+  id              String     @id @default(cuid())
+  sessionId       String
+  runId           String
+  memoryType      MemoryType
+  title           String
+  content         String     @db.Text
+  payload         Json?
+  importanceScore Float      @default(0.5)
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  run     ResearchRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, memoryType, importanceScore])
+  @@index([sessionId, createdAt])
+}
+
+model AgentCheckpoint {
+  id             String         @id @default(cuid())
+  sessionId      String
+  runId          String
+  checkpointType CheckpointType
+  summary        String         @db.Text
+  state          Json
+  createdAt      DateTime       @default(now())
+
+  session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  run     ResearchRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, createdAt])
+  @@index([sessionId, checkpointType])
+}
+
+model AgentEvent {
+  id        String   @id @default(cuid())
+  runId     String
+  sessionId String?
+  taskId    String?
+  agentName String
+  eventType String
+  title     String
+  message   String   @db.Text
+  payload   Json?
+  createdAt DateTime @default(now())
+
+  run     ResearchRun   @relation(fields: [runId], references: [id], onDelete: Cascade)
+  session AgentSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  task    AgentTask?    @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@index([runId, createdAt])
+  @@index([sessionId, createdAt])
+}
+
+model RunMessage {
+  id        String   @id @default(cuid())
+  runId     String
+  userId    String
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+
+  run  ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  user User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([runId, createdAt])
+}
+
+model CompletionAssessment {
+  id                   String   @id @default(cuid())
+  runId                String
+  sessionId            String
+  isComplete           Boolean
+  confidenceScore      Float
+  missingWork          Json     @default("[]")
+  blockers             Json     @default("[]")
+  recommendedNextTasks Json     @default("[]")
+  rationale            String   @db.Text
+  createdAt            DateTime @default(now())
+
+  run     ResearchRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+  session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([runId, createdAt])
+}
+
+model AgentEval {
+  id        String   @id @default(cuid())
+  runId     String
+  sessionId String
+  evalType  EvalType
+  score     Float
+  passed    Boolean
+  findings  Json     @default("{}")
+  createdAt DateTime @default(now())
+
+  run     ResearchRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+  session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([runId, evalType])
+}
+
+// -----------------------------------------------------------------------------
+// Scientific content
+// -----------------------------------------------------------------------------
+
+model SourceDocument {
+  id         String     @id @default(cuid())
+  runId      String
+  sourceType SourceType
+  title      String     @db.Text
+  authors    Json?
+  abstract   String?    @db.Text
+  url        String?
+  doi        String?
+  pmid       String?
+  year       Int?
+  raw        Json
+  createdAt  DateTime   @default(now())
+
+  run      ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  evidence Evidence[]
+
+  @@index([runId, sourceType])
+  @@index([runId, createdAt])
+  @@index([doi])
+  @@index([pmid])
+}
+
+model Hypothesis {
+  id                          String           @id @default(cuid())
+  runId                       String
+  title                       String
+  summary                     String           @db.Text
+  mechanism                   String           @db.Text
+  noveltyRationale            String           @db.Text
+  testability                 String           @db.Text
+  proposedExperimentHighLevel String           @db.Text
+  riskLevel                   String           @default("low")
+  confidenceScore             Float            @default(0.5)
+  noveltyScore                Float            @default(0.5)
+  feasibilityScore            Float            @default(0.5)
+  impactScore                 Float            @default(0.5)
+  evidenceScore               Float            @default(0.5)
+  overallScore                Float            @default(0.5)
+  status                      HypothesisStatus @default(generated)
+  parentHypothesisIds         Json?
+  clusterId                   String?
+  createdByAgent              String
+  createdAt                   DateTime         @default(now())
+  updatedAt                   DateTime         @updatedAt
+
+  run      ResearchRun   @relation(fields: [runId], references: [id], onDelete: Cascade)
+  evidence Evidence[]
+  rankings Ranking[]
+  debatesA DebateRound[] @relation("DebateA")
+  debatesB DebateRound[] @relation("DebateB")
+
+  @@index([runId, status])
+  @@index([runId, overallScore])
+  @@index([clusterId])
+}
+
+model Evidence {
+  id               String      @id @default(cuid())
+  runId            String
+  hypothesisId     String
+  sourceDocumentId String?
+  claim            String      @db.Text
+  supportType      SupportType
+  quote            String?     @db.Text
+  explanation      String      @db.Text
+  confidence       Float       @default(0.5)
+  createdAt        DateTime    @default(now())
+
+  run        ResearchRun     @relation(fields: [runId], references: [id], onDelete: Cascade)
+  hypothesis Hypothesis      @relation(fields: [hypothesisId], references: [id], onDelete: Cascade)
+  source     SourceDocument? @relation(fields: [sourceDocumentId], references: [id], onDelete: SetNull)
+
+  @@index([runId, hypothesisId])
+  @@index([hypothesisId, supportType])
+}
+
+model DebateRound {
+  id                 String   @id @default(cuid())
+  runId              String
+  sessionId          String
+  hypothesisAId      String
+  hypothesisBId      String
+  judgeAgent         String
+  argumentA          String   @db.Text
+  argumentB          String   @db.Text
+  verdict            String   @db.Text
+  winnerHypothesisId String?
+  scoreDeltaA        Float
+  scoreDeltaB        Float
+  createdAt          DateTime @default(now())
+
+  run     ResearchRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+  session AgentSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  hypA    Hypothesis   @relation("DebateA", fields: [hypothesisAId], references: [id], onDelete: Cascade)
+  hypB    Hypothesis   @relation("DebateB", fields: [hypothesisBId], references: [id], onDelete: Cascade)
+
+  @@index([runId, createdAt])
+}
+
+model Ranking {
+  id           String   @id @default(cuid())
+  runId        String
+  hypothesisId String
+  eloScore     Float    @default(1000)
+  rank         Int
+  rationale    String   @db.Text
+  createdAt    DateTime @default(now())
+
+  run        ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  hypothesis Hypothesis  @relation(fields: [hypothesisId], references: [id], onDelete: Cascade)
+
+  @@index([runId, rank])
+  @@index([hypothesisId])
+}
+
+model FinalReport {
+  id                       String   @id @default(cuid())
+  runId                    String
+  title                    String
+  executiveSummary         String   @db.Text
+  markdown                 String   @db.Text
+  json                     Json
+  completionCriteriaPassed Boolean  @default(false)
+  completionConfidence     Float    @default(0)
+  unresolvedGaps           Json?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  run ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, createdAt])
+}
+
+// -----------------------------------------------------------------------------
+// Tool & model call audit logs
+// -----------------------------------------------------------------------------
+
+model ToolCall {
+  id        String   @id @default(cuid())
+  runId     String
+  sessionId String?
+  taskId    String?
+  agentName String
+  toolName  String
+  input     Json     @default("{}")
+  output    Json?
+  error     String?
+  latencyMs Int?
+  createdAt DateTime @default(now())
+
+  run     ResearchRun   @relation(fields: [runId], references: [id], onDelete: Cascade)
+  session AgentSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  task    AgentTask?    @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@index([runId, createdAt])
+  @@index([runId, toolName])
+}
+
+model ModelCall {
+  id               String   @id @default(cuid())
+  runId            String
+  sessionId        String?
+  taskId           String?
+  agentName        String
+  provider         String
+  model            String
+  status           String
+  promptTokens     Int?
+  completionTokens Int?
+  estimatedCostUsd Float?
+  latencyMs        Int?
+  error            String?
+  createdAt        DateTime @default(now())
+
+  run     ResearchRun   @relation(fields: [runId], references: [id], onDelete: Cascade)
+  session AgentSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  task    AgentTask?    @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@index([runId, createdAt])
+  @@index([runId, provider, model])
+}
+
+/// Research Memory (persistent, cross-run — see docs/RESEARCH_MEMORY_ARCHITECTURE.md).
+/// Deliberately not a ResearchRun relation: memory operations aren't always
+/// tied to one run (recall could scope a *future* run before it exists), and
+/// this is an audit trail of calls to Hindsight, not memory content itself —
+/// the records live in Hindsight's own storage, not mirrored here.
+model MemoryOperation {
+  id              String   @id @default(cuid())
+  runId           String?
+  operation       String
+  provider        String
+  recordsWritten  Int?
+  recordsReturned Int?
+  tokensInjected  Int?
+  latencyMs       Int?
+  costUsd         Float    @default(0)
+  status          String
+  error           String?
+  createdAt       DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([operation, createdAt])
+}
+
+/// Canonical memory record (memory-integration fix B, 2026-08-24; content
+/// storage added 2026-08-24 per the portability requirement below).
+/// Hindsight is semantic storage + retrieval only — it is NOT authoritative
+/// for memoryType/epistemicStatus/sourceId/verificationStatus/provenance,
+/// confirmed unreliable in the V2 experiment (a positive hypothesis summary
+/// was recalled back mislabeled as a negative result after Hindsight's
+/// background consolidation). dedupHash is computed at retain time, BEFORE
+/// any Hindsight interaction, from the same input the `dedup:<hash>` tag is
+/// derived from — tags were confirmed to survive Hindsight's
+/// observation/world node split reliably where metadata did not, so
+/// dedupHash (recovered from the recalled item's own tags) is the join key
+/// back to this table, never the recalled item's own metadata.memoryType.
+///
+/// This table — not Hindsight — is the source of truth for research memory.
+/// `content` and `contentHash` exist so every durable memory record's actual
+/// text survives independently of whatever indexing/retrieval engine reads
+/// it: Hindsight today, potentially an association graph, a different
+/// embedding model, or a learned controller later. Swapping or losing
+/// Hindsight must never mean losing the underlying research. `@@map` keeps
+/// the original physical table name (this model was renamed from
+/// CanonicalMemoryMetadata) — a pure Prisma Client naming change, no table
+/// rename, so the row history is untouched.
+model CanonicalMemoryRecord {
+  dedupHash          String    @id
+  /// Equal to dedupHash in this implementation — Hindsight's retain never
+  /// returns a distinct real memory id synchronously (fact extraction can
+  /// yield 0..N graph nodes from one item). Kept as its own column to match
+  /// the canonical-metadata field contract without conflating "our stable
+  /// identity" with "whatever id field name a future backend might return."
+  memoryId           String
+  /// The record's actual text, verbatim — the ground truth an indexing
+  /// engine's own echo (Hindsight's or any future one) is checked against,
+  /// never trusted over. Was nullable during the 2026-08-24 backfill
+  /// migration (scripts/backfill-canonical-content.ts); required since.
+  content            String
+  /// sha256(content) — an explicit, full-length integrity check independent
+  /// of dedupHash (which is itself content-derived but truncated to 24 hex
+  /// chars and mixed with memoryType/sourceId, not a pure content hash).
+  contentHash        String
+  memoryType         String
+  epistemicStatus    String?
+  sourceType         String?
+  sourceId           String?
+  sourceUrl          String?
+  runId              String?
+  mechanism          String?
+  regime             String?
+  failureMode        String?
+  evidenceStatus     String?
+  verificationStatus String?
+  provenance         String?
+  confidence         Float?
+  supersedes         String?
+  supersededBy       String?
+  createdAt          DateTime  @default(now())
+
+  @@index([runId])
+  @@index([memoryType])
+  @@map("CanonicalMemoryMetadata")
+}
+
+/// Reserved, dedicated storage for a run's recalled prior-memory context
+/// (memory-integration fix A + C, 2026-08-24). Deliberately NOT an
+/// AgentMemory row — AgentMemory feeds buildContextBlock()'s shared,
+/// size-ordered budget, which is exactly what silently dropped the
+/// recalled block in pilot V2 (objective/plan/completion-criteria,
+/// same-or-higher priority and always written first, consumed the whole
+/// 4000-char budget before the recall entry was ever reached). One row per
+/// run (unique runId) — its existence is also the recall-once-per-run
+/// guard: if a row already exists, InitializerAgent reuses it instead of
+/// recalling again on a retry.
+model ResearchRunMemoryContext {
+  id            String   @id @default(cuid())
+  runId         String   @unique
+  recordIds     Json // dedupHash values of the records included, for traceability
+  contextText   String   @db.Text // the fully formatted "PRIOR PROJECT MEMORY" block, ready to inject
+  contextHash   String // sha256 of contextText — sanity-gate / prompt-delivery verification
+  tokenEstimate Int
+  recalledAt    DateTime @default(now())
+  createdAt     DateTime @default(now())
+}
+
+// -----------------------------------------------------------------------------
+// Research Memory Lab (docs/memory-lab/) — a second, independent track from
+// the tables above. Everything below is purely additive: no existing model,
+// column, or row is touched. CanonicalMemoryRecord / HindsightResearchMemoryProvider
+// (bankId "researchos", the default) remain the single, unmodified production
+// memory ("Memory A"). These tables exist so an isolated, freely-mutable
+// "Memory B" can be seeded from a frozen copy of Memory A's canonical
+// knowledge and experimented on without ever writing back into
+// CanonicalMemoryRecord or the "researchos" Hindsight bank. See
+// docs/memory-lab/ARCHITECTURE.md.
+// -----------------------------------------------------------------------------
+
+/// An immutable manifest describing one frozen export of CanonicalMemoryRecord
+/// at a point in time (PROJECT_MEMORY_SNAPSHOT_V1, etc.). Application code
+/// never updates a row here after creation — only INSERTs via
+/// scripts/memory-lab-create-snapshot.ts. Re-running the snapshot script
+/// creates a new snapshotId; it never mutates an old one.
+model MemoryLabSnapshot {
+  snapshotId           String                     @id
+  createdAt            DateTime                   @default(now())
+  /// Best-effort `git rev-parse HEAD` at snapshot time — informational only,
+  /// never used for cache/identity (the content hashes below are).
+  sourceCommit         String?
+  schemaVersion         Int                        @default(1)
+  canonicalRecordCount  Int
+  /// sha256 over the sorted list of "dedupHash:contentHash" pairs — a single
+  /// number that changes iff the underlying record set or any record's
+  /// content changed.
+  aggregateHash         String
+  memoryTypeCounts       Json
+  epistemicStatusCounts  Json
+  sourceRunCounts        Json
+  /// Count of snapshotted records with a non-null `provenance` field.
+  provenanceCoverage     Int
+  label                  String?
+  records                MemoryLabSnapshotRecord[]
+
+  @@index([createdAt])
+}
+
+/// One frozen row per canonical record captured into a snapshot — a verbatim
+/// copy of CanonicalMemoryRecord's fields at capture time, keyed by
+/// (snapshotId, dedupHash) so the same dedupHash can appear, unmodified, in
+/// multiple snapshots. Rebuilding Memory B reads *these* rows, never the
+/// live CanonicalMemoryRecord table, so portability doesn't silently depend
+/// on Memory A's table continuing to hold the same data forever.
+model MemoryLabSnapshotRecord {
+  snapshotId         String
+  dedupHash          String
+  content            String
+  contentHash        String
+  memoryType         String
+  epistemicStatus    String?
+  sourceType         String?
+  sourceId           String?
+  sourceUrl          String?
+  runId              String?
+  mechanism          String?
+  regime             String?
+  failureMode        String?
+  evidenceStatus     String?
+  verificationStatus String?
+  provenance         String?
+  confidence         Float?
+  supersedes         String?
+  supersededBy       String?
+  /// CanonicalMemoryRecord.createdAt at capture time — distinct from capturedAt below.
+  originalCreatedAt  DateTime
+  capturedAt         DateTime @default(now())
+
+  snapshot MemoryLabSnapshot @relation(fields: [snapshotId], references: [snapshotId], onDelete: Cascade)
+
+  @@id([snapshotId, dedupHash])
+  @@index([snapshotId])
+}
+
+/// Memory B's OWN canonical-metadata store — the experimental-track
+/// equivalent of CanonicalMemoryRecord, deliberately a *separate* table so
+/// nothing an experimental provider writes can ever land in Memory A's
+/// production table. Scoped by (bankId, dedupHash): each Memory B
+/// variant/bank gets its own isolated row set, and the same dedupHash can
+/// exist independently under several bankIds (e.g. "researchos_memlab_b0"
+/// and "researchos_memlab_b1") without collision.
+model MemoryLabExperimentalRecord {
+  bankId             String
+  dedupHash          String
+  /// Which experimental variant wrote this (e.g. "B0", "B1") — informational,
+  /// bankId is the actual isolation key.
+  variant            String
+  content            String
+  contentHash        String
+  memoryType         String
+  epistemicStatus    String?
+  sourceType         String?
+  sourceId           String?
+  sourceUrl          String?
+  runId              String?
+  mechanism          String?
+  regime             String?
+  failureMode        String?
+  evidenceStatus     String?
+  verificationStatus String?
+  provenance         String?
+  confidence         Float?
+  supersedes         String?
+  supersededBy       String?
+  /// Set when this record was seeded from a frozen snapshot rather than
+  /// written directly during an experiment — traceability back to
+  /// MemoryLabSnapshot.
+  sourceSnapshotId   String?
+  /// SNAPSHOT_SEED | CONTINUOUS_MIRROR | EXPERIMENTAL_WRITE — how this row
+  /// came to exist. CONTINUOUS_MIRROR (added phase 2, contract §2-3): a
+  /// fire-and-forget copy of a real Memory A write, made at the moment A
+  /// wrote it — canonical facts only, never a Hindsight retain() call (that
+  /// stays paid-gated). Defaults to SNAPSHOT_SEED to match every row this
+  /// table could hold before this field existed (all seeding to date has
+  /// gone through seedExperimentalProviderFromSnapshot()).
+  origin             String   @default("SNAPSHOT_SEED")
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@id([bankId, dedupHash])
+  @@index([bankId])
+  @@index([memoryType])
+  @@index([origin])
+}
+
+/// Utility-weighted associative memory graph overlay for Memory B variant B1+
+/// (docs/memory-lab/ARCHITECTURE.md §Associative graph). Every edge is
+/// scoped to one bankId — deleting/rebuilding a bank's graph never touches
+/// another bank's edges, Memory A included (Memory A has none). Weight
+/// components are stored separately per the contract's explicit
+/// instruction — no single collapsed "weight" column.
+model MemoryLabGraphEdge {
+  edgeId               String   @id @default(cuid())
+  bankId               String
+  sourceNode           String
+  targetNode           String
+  /// SIMILAR_TO | CO_OCCURS_WITH | PART_OF | CAUSED_BY | SUPPORTS |
+  /// CONTRADICTS | SUPERSEDES | DEPENDS_ON | USED_WITH | FAILED_WITH | DERIVED_FROM
+  edgeType             String
+  /// DETERMINISTIC_EDGE | MODEL_PROPOSED_EDGE | MEASURED_UTILITY_EDGE — see
+  /// src/lib/memory-lab/graph.ts. Only DETERMINISTIC_EDGE has a producing
+  /// code path today.
+  creationMethod       String
+  semanticStrength     Float?
+  cooccurrenceStrength Float?
+  causalConfidence     Float?
+  utilityStrength      Float?
+  /// dedupHash values (MemoryLabExperimentalRecord) this edge was derived from.
+  sourceRecordIds      Json
+  /// Human-readable derivation rule, e.g. "same runId" or "canonical supersedes field".
+  provenance           String
+  confidence           Float?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  @@unique([bankId, sourceNode, targetNode, edgeType])
+  @@index([bankId])
+  @@index([sourceNode])
+  @@index([targetNode])
+}
+
+/// Diagnostic log for SHADOW_MEMORY_B mode (docs/memory-lab/SHADOW_MODE.md).
+/// Written *in addition to*, never in place of, ResearchOS's normal Memory A
+/// recall — see src/lib/memory-lab/shadow.ts. Never read by any production
+/// answer path; exists purely for later offline A-vs-B analysis.
+model MemoryLabShadowLog {
+  id              String   @id @default(cuid())
+  runId           String?
+  queryHash       String
+  timestamp       DateTime @default(now())
+  aRecordIds      Json
+  bRecordIds      Json
+  overlapCount    Int
+  aContextTokens  Int?
+  bContextTokens  Int?
+  aLatencyMs      Int?
+  bLatencyMs      Int?
+  candidateCountA Int?
+  candidateCountB Int?
+  graphExpansions Int?
+  /// Set (never thrown) when the B-side shadow recall itself failed —
+  /// the log row is still written so a broken shadow path is visible
+  /// without ever affecting the production request that triggered it.
+  errorB          String?
+  createdAt       DateTime @default(now())
+
+  @@index([runId])
+  @@index([timestamp])
+}
+
+/// SESSION_MEMORY_TRACE (contract §6-7, phase 2 of the Memory Lab work) —
+/// the full observable memory lifecycle for one real ResearchOS turn: what
+/// was asked, what each memory retrieved, what got injected, what got
+/// written afterward, and (filled in later, by a future offline job) how
+/// much of what was written was ever actually reused. Never private
+/// chain-of-thought — only ids, hashes, counts, and short previews of the
+/// research goal text itself (not a secret in this system).
+///
+/// ResearchOS's unit of work is a whole ResearchRun, not a per-message
+/// chat turn, so `sessionId` = ResearchRun.id and `turnId`/`phase`
+/// distinguish the run's two real memory touchpoints: one RECALL (at
+/// InitializerAgent start) and one RETAIN (at MetaReviewAgent end).
+model MemoryLabSessionTrace {
+  id        String   @id @default(cuid())
+  sessionId String
+  /// "recall" | "retain" — mirrors `phase` today (kept as a separate field
+  /// since a future finer-grained turn concept, e.g. per-agent-step, would
+  /// need turnId to vary independently of phase).
+  turnId    String
+  /// RECALL | RETAIN
+  phase     String
+  timestamp DateTime @default(now())
+
+  /// sha256 of the research goal text — never the raw text itself.
+  queryHash    String?
+  /// First 200 chars of the research goal — research questions in this
+  /// system aren't private user data, so a short preview aids debugging
+  /// without needing to join back to ResearchRun for every trace row.
+  queryPreview String?
+  /// Cheap proxy for "what did Memory A's canonical store look like right
+  /// now" — sha256(recordCount + ":" + latest createdAt), NOT a full
+  /// content hash (that's MemoryLabSnapshot.aggregateHash's job, and
+  /// recomputing it on every trace write would mean re-hashing the entire
+  /// table per turn). Changes whenever the canonical store changes size or
+  /// gains a newer record; does not detect an in-place content edit
+  /// (canonical records are never edited in place today, so this is exact
+  /// in practice, not just approximate).
+  canonicalStateHash String?
+  /// Simple provider identity strings today (e.g. "hindsight:researchos"),
+  /// not a full config-hash versioning system — see
+  /// docs/memory-lab/ARCHITECTURE.md's SESSION_MEMORY_TRACE section for
+  /// why a fuller version isn't built yet.
+  controlVersion      String?
+  experimentalVersion String?
+
+  aRetrievedIds  Json?
+  aScores        Json?
+  aInjectedIds   Json?
+  aContextTokens Int?
+  aLatencyMs     Int?
+
+  bRetrievedIds     Json?
+  bScores           Json?
+  bGraphExpandedIds Json?
+  bContextTokens    Int?
+  bLatencyMs        Int?
+
+  /// Always "A" in this phase — Memory B/shadow never produces the real
+  /// answer (see docs/memory-lab/SHADOW_MODE.md). Kept as an explicit
+  /// column, not assumed, so a future phase that changes this has to
+  /// change it here visibly rather than silently.
+  whichMemoryProducedAnswer String?
+
+  /// RETAIN-phase fields only (null on RECALL rows).
+  newCanonicalRecordIds Json?
+  attemptedCount        Int?
+  retainedCount         Int?
+  /// Always "PENDING_ASYNC" today — the continuous mirror
+  /// (src/lib/memory-lab/sync.ts) is deliberately fire-and-forget and
+  /// non-blocking, so its outcome isn't known synchronously at trace-write
+  /// time. scripts/memory-lab-sync-watchdog.ts is the authoritative,
+  /// after-the-fact source of truth for whether it actually landed.
+  bMirrorStatus String?
+
+  /// Filled in later by a future offline analysis job — null until then.
+  laterReuseCount       Int?
+  laterUsefulReuseCount Int?
+
+  createdAt DateTime @default(now())
+
+  @@index([sessionId])
+  @@index([phase])
+  @@index([timestamp])
+}
+
+/// Append-only persistent state for the Memory Lab as a whole (contract
+/// §31/§32) — one row per experiment/lifecycle event, never updated in
+/// place, so no historical experiment record is ever silently overwritten.
+/// "Current" state is simply the most recent row by createdAt.
+model MemoryLabExperiment {
+  id                   String   @id @default(cuid())
+  memoryLabVersion     String
+  controlProvider      String
+  experimentalProvider String
+  snapshotId           String?
+  snapshotHash         String?
+  recordCount          Int?
+  bVariant             String?
+  shadowEnabled        Boolean  @default(false)
+  /// NOT_STARTED | INFRA_ONLY | STATIC_BENCHMARK_READY | LONGITUDINAL_BENCHMARK_READY | STATIC_BENCHMARK_RUN | LONGITUDINAL_BENCHMARK_RUN
+  benchmarkStatus      String
+  lastReadinessCheck   Json?
+  /// Free-form log of what this row's event actually did (script name, args, result summary).
+  event                Json?
+  costUsd              Float    @default(0)
+  knownIssues          Json?
+  note                 String?
+  createdAt            DateTime @default(now())
+
+  @@index([createdAt])
+}
