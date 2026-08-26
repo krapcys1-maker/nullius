@@ -325,6 +325,10 @@ Playwright
 
 ## Contributing
 
+**[docs/WHERE_TO_START.md](docs/WHERE_TO_START.md)** lists real, currently-open work
+with the data behind each one — three that need no pipeline knowledge, three that
+change what the agent can do.
+
 Bug reports that show the system claiming more than its evidence supports are the most
 valuable thing you can send. One house rule: any change touching an evidence decision
 needs a test that **fails when the fix is reverted**. See
