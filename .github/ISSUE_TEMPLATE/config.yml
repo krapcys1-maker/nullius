@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/krapcys1-maker/nullius/security/advisories/new
+    about: Anything involving credentials, data access, or escaping the budget ceiling — report privately, not here.
+  - name: Question or idea
+    url: https://github.com/krapcys1-maker/nullius/discussions
+    about: For "how would I…", "has anyone tried…", or a design argument that is not yet a bug.

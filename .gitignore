@@ -39,3 +39,6 @@ data/hindsight/
 
 # Research bridge watcher — runtime cursor/event state, regenerated on startup
 data/research-bridge/
+
+# vitest --reporter=json output (CI writes it, never commit it)
+vitest-report.json

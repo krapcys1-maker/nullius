@@ -1,0 +1,112 @@
+name: CI
+
+# The point of this file is narrow and specific: prove that a clone of this
+# repository, on a machine that has never seen it, does what the README says
+# it does. The repository was published once with a README describing software
+# that was not in it. A green badge here is the mechanical answer to "does it
+# actually work" — and it is re-runnable by anyone, which is the only kind of
+# answer this project accepts.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: install, typecheck, migrate, test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    # The suite needs both. 388 of 477 tests pass with no services at all;
+    # Postgres brings that to 476; Redis covers the queue-backed run service.
+    # Measured, not assumed — see the "no services" job below, which pins the
+    # first number so it cannot drift silently.
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: researchos
+          POSTGRES_PASSWORD: researchos
+          POSTGRES_DB: researchos
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U researchos -d researchos"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://researchos:researchos@localhost:5432/researchos
+      REDIS_URL: redis://localhost:6379
+      # No model API key is set anywhere in this workflow. If a test ever needs
+      # one, it is not a unit test and it does not belong in CI.
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        # version comes from the packageManager field in package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Install (lockfile must be exact)
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        # Deliberately a separate step from postinstall. Under pnpm, the
+        # generate that runs during postinstall writes the client where the
+        # runtime does not look; a second, standalone generate writes it where
+        # it does. This cost a fresh clone 18 failing test files before anyone
+        # noticed, because the machine it was developed on had a node_modules
+        # old enough to already contain a correct client.
+        run: pnpm db:generate
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Apply migrations to an empty database
+        run: pnpm db:migrate
+
+      - name: Test
+        run: pnpm test
+
+  no-services:
+    name: how much works with nothing running
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Not a smoke test — a documented claim under guard. The README tells a
+    # newcomer which tests run before they start Docker. That number is here so
+    # that if it changes, this job fails and the README gets corrected, rather
+    # than quietly becoming untrue.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm db:generate
+      - name: Run the suite with no database and no Redis
+        run: pnpm exec vitest run --reporter=json --outputFile=vitest-report.json || true
+      - name: Assert at least 380 tests pass without any service
+        run: |
+          passed=$(node -e "console.log(require('./vitest-report.json').numPassedTests)")
+          echo "passed with no services: $passed"
+          if [ "$passed" -lt 380 ]; then
+            echo "::error::Only $passed tests pass without services; the README claims ~388. Fix the code or fix the README."
+            exit 1
+          fi

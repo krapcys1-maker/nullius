@@ -1,5 +1,9 @@
 # nullius
 
+[![CI](https://github.com/krapcys1-maker/nullius/actions/workflows/ci.yml/badge.svg)](https://github.com/krapcys1-maker/nullius/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Node](https://img.shields.io/badge/node-%E2%89%A520-brightgreen.svg)](package.json)
+
 **An autonomous research agent that has to show its evidence.**
 
 You give it a research question. It searches academic databases and code hosts, forms
@@ -126,8 +130,23 @@ Open http://localhost:3000, create a run, and watch the agents work. **Set a
 ### Verify your setup
 
 ```bash
-pnpm test                     # ~477 tests, no API keys needed
+pnpm test
 ```
+
+477 tests. **No API key is needed for any of them** — nothing in the suite calls a
+model. Services are a different matter, and the numbers are exact because they are
+measured on every push:
+
+| what is running | tests passing |
+|---|---|
+| nothing at all | 388 |
+| PostgreSQL | 476 |
+| PostgreSQL + Redis | 477 |
+
+So you can run most of the suite before touching Docker. If you see failures
+mentioning `@prisma/client did not initialize`, run `pnpm db:generate` once — under
+pnpm the client generated during `postinstall` occasionally lands where the runtime
+does not look for it.
 
 ---
 

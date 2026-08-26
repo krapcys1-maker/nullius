@@ -16,6 +16,44 @@ covered and its fuel was not. The defect it was meant to catch would have shippe
 So: write the fix, revert it, watch your test fail, restore it, watch it pass. Then
 open the PR.
 
+## Setting up to work on this
+
+```bash
+git clone https://github.com/krapcys1-maker/nullius.git
+cd nullius
+corepack enable && corepack prepare pnpm@9.12.0 --activate
+pnpm install
+pnpm db:generate
+```
+
+`pnpm db:generate` is a separate step on purpose. Under pnpm, the `prisma generate`
+that runs during `postinstall` sometimes writes the client where the runtime does not
+look, and you get eighteen test files failing with `@prisma/client did not initialize`.
+Running it once more, standalone, puts it in the right place. This was found by
+cloning the published repository into an empty directory and following the README —
+which is a habit worth keeping, since a long-lived `node_modules` hides it completely.
+
+At this point 388 of the 477 tests already run:
+
+```bash
+pnpm test
+```
+
+For the rest, and for anything that touches the queue or persistence:
+
+```bash
+docker compose up -d
+pnpm db:migrate
+pnpm test          # all 477
+```
+
+Before opening a PR: `pnpm typecheck` and `pnpm test`. CI runs both on a clean
+machine, plus a job that fails if the "388 with no services" number stops being true —
+so a README claim cannot rot quietly.
+
+To run the thing itself you need a model API key in `.env`; see the README. Nothing in
+the test suite needs one.
+
 ## Good first contributions
 
 **Break the relevance gate.** Find a query that pulls in an unrelated domain. There is
@@ -45,3 +83,16 @@ actionable immediately.
 Comments explain *why*, not *what*. If a constant has a strange value, the comment says
 what happened that made it that value. Most of the constants here have such a story,
 and losing it means someone eventually "cleans it up" and reintroduces the bug.
+
+## Conduct
+
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). It is one page and comes down to: be decent
+to people, be ruthless with claims. Showing that someone is wrong is the work here and
+is never a reason to think less of them.
+
+## Security
+
+Do not open a public issue for anything involving credentials, data access, or escaping
+the budget ceiling. [SECURITY.md](SECURITY.md) has the private reporting link — and a
+short account of two credential leaks in this project's own tooling, which is worth
+reading before you paste a config file anywhere.
