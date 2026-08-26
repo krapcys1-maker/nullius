@@ -32,6 +32,9 @@ import { buildRunOutputRecords } from "../src/lib/research-memory/pipeline-bridg
 import { HindsightResearchMemoryProvider } from "../src/lib/research-memory/hindsight-provider";
 import { WriteGateError } from "../src/lib/research-memory/write-gate";
 import { deleteBank, createOrUpdateBank } from "../src/lib/memory-lab/bank-admin";
+import { createMemoryLabExperimentalProvider } from "../src/lib/memory-lab/experimental-provider";
+
+const DEFAULT_BANK = "researchos";
 import type { MemoryRecordInput } from "../src/lib/research-memory/types";
 
 const BACKUP_DIR = "data/research-memory/backups";
@@ -113,7 +116,21 @@ async function main() {
   await createOrUpdateBank(bankId, BANK_NAMES[bankId] ?? bankId);
   console.log("bank recreated empty.");
 
-  const provider = new HindsightResearchMemoryProvider({ bankId });
+  // A lab bank needs the experimental provider, not the default one.
+  //
+  // `new HindsightResearchMemoryProvider({ bankId })` sets the Hindsight bank
+  // but leaves the canonical store at its default, which is Memory A's table.
+  // Rebuilding researchos_memlab_b0 therefore wrote the index to bank B and
+  // the metadata to table A, where every dedupHash already existed, so the
+  // upserts were no-ops and MemoryLabExperimentalRecord stayed empty. The
+  // script reported "written: 245" throughout, because retain() had genuinely
+  // succeeded — just into the wrong table.
+  //
+  // Found on 2026-08-26 by checking the row counts after a rebuild instead of
+  // reading the script's own success line.
+  const provider = bankId === DEFAULT_BANK
+    ? new HindsightResearchMemoryProvider({ bankId })
+    : createMemoryLabExperimentalProvider({ variant: "B0", bankId });
   let retained = 0;
   let rejected = 0;
   for (const rec of records) {
