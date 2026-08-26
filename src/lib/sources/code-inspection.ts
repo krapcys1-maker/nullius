@@ -65,6 +65,43 @@ export interface CodeMatch {
   snippet: string;
   /** The matched line alone — lets a reader see whether it is code or prose. */
   snippetLine: string;
+  /**
+   * Set only when this match is prose (comment or docstring) and the same file
+   * also contains a real code line using a distinctive word of the matched
+   * term. That code line is the implementation site the prose is talking
+   * about, and it — not the prose — is what a verdict should cite.
+   *
+   * Null on a prose match means the file names the mechanism and never uses it:
+   * the repository describing itself, which is REPO_CLAIM, not CODE_VERIFIED.
+   */
+  corroboratingCode?: { line: number; text: string } | null;
+}
+
+/** Words specific enough that seeing one in code corroborates a prose mention. */
+function distinctiveWords(term: string): string[] {
+  return term
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 5 && !["based", "using", "which", "these", "there", "their"].includes(w));
+}
+
+/**
+ * Looks for a non-comment line in the same file that uses a distinctive word of
+ * `term`. A docstring saying "- Personalized PageRank based re-ranking" is a
+ * claim; the same file calling `personalized_pagerank(...)` is the thing the
+ * claim is about.
+ */
+function findCorroboratingCode(lines: string[], term: string, skipIndex: number): { line: number; text: string } | null {
+  const words = distinctiveWords(term);
+  if (words.length === 0) return null;
+  for (let i = 0; i < lines.length; i++) {
+    if (i === skipIndex) continue;
+    const line = lines[i];
+    if (looksLikeComment(line)) continue;
+    const lower = line.toLowerCase();
+    if (words.some((w) => lower.includes(w))) return { line: i + 1, text: line.slice(0, 200) };
+  }
+  return null;
 }
 
 /**
@@ -294,6 +331,8 @@ export async function inspectRepository(
             .slice(Math.max(0, i - SNIPPET_CONTEXT_LINES), i + SNIPPET_CONTEXT_LINES + 1)
             .join("\n")
             .slice(0, 800),
+          // Only prose needs corroborating; a match already in code is its own.
+          corroboratingCode: looksLikeComment(lines[i]) ? findCorroboratingCode(lines, term, i) : undefined,
         });
         break;
       }
@@ -333,30 +372,71 @@ export async function inspectRepository(
   const distinctSingles = new Set(
     matches.filter((m) => !isMechanisticPhrase(m.matchedTerm)).map((m) => m.matchedTerm.toLowerCase()),
   );
-  const verified = phraseMatches.length > 0 || distinctSingles.size >= 2;
+  // A match inside a comment or a docstring is the repository describing
+  // itself. On this project's own ladder that is REPO_CLAIM — one rung below
+  // CODE_VERIFIED, which means we read the code and saw the mechanism.
+  //
+  // That distinction used to be computed here and then ignored. A prose-only
+  // phrase still returned CODE_VERIFIED, with "(in a comment — prose mention,
+  // not an implementation site)" appended to the reason: the system knew, said
+  // so out loud, and graded it as code anyway.
+  //
+  // Found by inspecting OSU-NLP-Group/HippoRAG by hand. "personalized pagerank"
+  // matched HippoRAG.py:700, which is the line "- Personalized PageRank based
+  // re-ranking" — a bullet in the docstring of `retrieve`. HippoRAG does
+  // implement PPR, and that is not the point. The point is that this inspection
+  // never read the line where it does, so the verdict was not earned. No test
+  // caught it because every test fed the gate synthetic code lines.
+  const codePhrases = phraseMatches.filter((m) => !looksLikeComment(m.snippetLine));
+  // Prose that points at real code in the same file. A comment reading
+  // "# personalized pagerank over the candidate graph" directly above
+  // `nx.pagerank(graph, personalization=seeds)` is an annotation of an
+  // implementation, not a marketing line — and refusing it would trade this
+  // overclaim for a false negative, which is the same error facing the other way.
+  const corroboratedPhrases = phraseMatches.filter((m) => looksLikeComment(m.snippetLine) && m.corroboratingCode);
+  const uncorroboratedPhrase = codePhrases.length === 0 && corroboratedPhrases.length === 0 ? phraseMatches[0] : undefined;
+  const codeSingles = new Set(
+    matches
+      .filter((m) => !isMechanisticPhrase(m.matchedTerm) && !looksLikeComment(m.snippetLine))
+      .map((m) => m.matchedTerm.toLowerCase()),
+  );
+  const proseOnlyPhrase = uncorroboratedPhrase;
+  const verified = codePhrases.length > 0 || corroboratedPhrases.length > 0 || codeSingles.size >= 2;
   const verdictReason = verified
-    ? phraseMatches.length > 0
-      ? `matched mechanism phrase "${phraseMatches[0].matchedTerm}" at ${phraseMatches[0].file}:${phraseMatches[0].line}` +
-        (phraseMatches[0].symbol ? ` in \`${phraseMatches[0].symbol}\`` : "") +
-        (looksLikeComment(phraseMatches[0].snippetLine ?? "") ? " (in a comment — prose mention, not an implementation site)" : "")
-      : `matched ${distinctSingles.size} distinct mechanism terms (${[...distinctSingles].join(", ")})` +
+    ? codePhrases.length > 0
+      ? `matched mechanism phrase "${codePhrases[0].matchedTerm}" at ${codePhrases[0].file}:${codePhrases[0].line}` +
+        (codePhrases[0].symbol ? ` in \`${codePhrases[0].symbol}\`` : "")
+      : corroboratedPhrases.length > 0
+        ? // Cite the code, not the comment that advertised it. The comment is how
+          // we found the site; the site is the evidence.
+          (() => {
+            const m = corroboratedPhrases[0];
+            const c = m.corroboratingCode!;
+            return (
+              `mechanism phrase "${m.matchedTerm}" named in a comment at ${m.file}:${m.line}` +
+              (m.symbol ? ` in \`${m.symbol}\`` : "") +
+              `, backed by code at ${m.file}:${c.line} — ${c.text.trim().slice(0, 90)}`
+            );
+          })()
+      : `matched ${codeSingles.size} distinct mechanism terms in code (${[...codeSingles].join(", ")})` +
         // Name a location for this path too. Validation run #4 justified two
         // CODE_VERIFIED verdicts with a bare list of words and no file:line,
         // so half of each verdict could not be checked against anything.
         (() => {
           const best = matches
-            .filter((m) => !isMechanisticPhrase(m.matchedTerm))
+            .filter((m) => !isMechanisticPhrase(m.matchedTerm) && !looksLikeComment(m.snippetLine))
             .sort((a, b) => matchStrength(b) - matchStrength(a))[0];
           if (!best) return "";
-          return (
-            ` — e.g. "${best.matchedTerm}" at ${best.file}:${best.line}` +
-            (best.symbol ? ` in \`${best.symbol}\`` : "") +
-            (looksLikeComment(best.snippetLine) ? " (in a comment)" : "")
-          );
+          return ` — e.g. "${best.matchedTerm}" at ${best.file}:${best.line}` + (best.symbol ? ` in \`${best.symbol}\`` : "");
         })()
-    : matches.length > 0
-      ? `only ${distinctSingles.size} distinct generic term(s) matched — below the evidence bar for CODE_VERIFIED`
-      : "no mechanism phrase or term matched in the files read";
+    : proseOnlyPhrase
+      ? `mechanism phrase "${proseOnlyPhrase.matchedTerm}" appears at ${proseOnlyPhrase.file}:${proseOnlyPhrase.line}` +
+        (proseOnlyPhrase.symbol ? ` in \`${proseOnlyPhrase.symbol}\`` : "") +
+        ` but only inside a comment or docstring, and no line of code in that file uses the mechanism —` +
+        ` the repository describing itself, which is a repo claim, not code evidence`
+      : matches.length > 0
+        ? `only ${distinctSingles.size} distinct generic term(s) matched — below the evidence bar for CODE_VERIFIED`
+        : "no mechanism phrase or term matched in the files read";
   const hasEvalArtifacts = artifacts.evaluation.length > 0 && artifacts.results.length > 0;
 
   return {
@@ -377,9 +457,20 @@ export function describeInspection(r: CodeInspectionResult): string {
   if (r.outcome === "INSPECTION_FAILED") {
     return `${r.repo}: inspection failed (${r.failureReason ?? "unknown"}) — nothing established either way.`;
   }
+  // Both branches defer to verdictReason rather than re-deriving a summary.
+  // They used to re-derive, and both got it wrong in the same direction. The
+  // CODE_NOT_VERIFIED line said "found no match" even when matches existed and
+  // were merely prose, and the CODE_VERIFIED line cited r.matches[0] — the
+  // first match in file order — while the verdict rested on a different, better
+  // one. Two independently-written summaries of one decision is two chances to
+  // describe it more confidently than it was made.
+  const scope = `searched ${r.filesExamined.length}/${r.filesEnumerated} source file(s)`;
   if (r.outcome === "CODE_NOT_VERIFIED") {
-    return `${r.repo}: searched ${r.filesExamined.length}/${r.filesEnumerated} source file(s) for ${r.searchedTerms.join(", ")} and found no match. This does not establish that no implementation exists.`;
+    // The disclaimer is unconditional, not a fallback for when there is no
+    // reason to give. Every negative this function produces is a statement
+    // about what was read, never about what exists.
+    const found = r.verdictReason ?? `no match for ${r.searchedTerms.join(", ")}`;
+    return `${r.repo}: ${scope}. Not verified — ${found}. This does not establish that no implementation exists.`;
   }
-  const top = r.matches[0];
-  return `${r.repo}: found ${r.matches.length} match(es), e.g. ${top.file}:${top.line}${top.symbol ? ` in \`${top.symbol}\`` : ""} matching "${top.matchedTerm}".`;
+  return `${r.repo}: ${scope}, found ${r.matches.length} match(es). Verified — ${r.verdictReason ?? "no reason recorded"}`;
 }

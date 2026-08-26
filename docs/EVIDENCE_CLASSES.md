@@ -58,6 +58,27 @@ Two further filters apply to what counts as a term at all:
 Matching is whole-token. `fusion` must not match `confusion` — it did, once, and was
 offered as mechanism evidence.
 
+### Prose does not count on its own
+
+A match inside a comment or a docstring is the repository describing itself. That is
+`REPO_CLAIM`, one rung down. It counts toward `CODE_VERIFIED` only when a non-comment
+line **in the same file** uses a distinctive word of the matched term — and then the
+verdict cites that code line, not the comment. The comment is how the site was found;
+the site is the evidence.
+
+The distinction is not "comments are worthless". A `# personalized pagerank over the
+candidate graph` sitting directly above `nx.pagerank(graph, personalization=seeds)` is
+an annotation of a real implementation, and refusing it would trade an overclaim for a
+false negative — the same error facing the other way. What does not count is a feature
+list in a docstring above a body that does nothing.
+
+This rule was added after the gate granted `CODE_VERIFIED` to
+`OSU-NLP-Group/HippoRAG` on `HippoRAG.py:700` — the line
+`- Personalized PageRank based re-ranking`, a bullet in the docstring of `retrieve`.
+HippoRAG does implement personalized PageRank, at line 2168, which that inspection had
+not read. A verdict that happens to be true about the world, reached from evidence that
+does not support it, is still a broken instrument.
+
 ## Provenance is mandatory
 
 A granted class carries, in durable storage:

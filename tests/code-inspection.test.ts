@@ -102,7 +102,11 @@ describe("CODE_VERIFIED requires a real file and symbol", () => {
       "fetch",
       mockGithub({
         tree: TREE_WITH_SOURCE,
-        files: { "src/retrieval/graph.py": "def f():\n    # personalized pagerank\n    pass" },
+        // Real call, not `pass`. These depth tests are about artifacts, but a
+        // fixture whose body does nothing quietly asserts that a comment alone
+        // earns CODE_VERIFIED — which is how the prose-only overclaim survived
+        // a green suite.
+        files: { "src/retrieval/graph.py": "def f():\n    # personalized pagerank\n    return personalized_pagerank(graph)" },
       }),
     );
 
@@ -117,7 +121,7 @@ describe("CODE_VERIFIED requires a real file and symbol", () => {
       "fetch",
       mockGithub({
         tree: { tree: [{ type: "blob", path: "src/a.py", size: 200 }] },
-        files: { "src/a.py": "def f():\n    # personalized pagerank\n    pass" },
+        files: { "src/a.py": "def f():\n    # personalized pagerank\n    return personalized_pagerank(graph)" },
       }),
     );
 
@@ -158,7 +162,9 @@ describe("the evidence bar for CODE_VERIFIED", () => {
       "fetch",
       mockGithub({
         tree: { tree: [{ type: "blob", path: "src/a.py", size: 300 }] },
-        files: { "src/a.py": "def f():\n    # bitemporal valid time\n    # transaction clock\n    pass" },
+        // Both terms in code. Counting distinct terms is only meaningful if the
+        // terms are used; two words in two comments is one sentence of prose.
+        files: { "src/a.py": "def f():\n    row = bitemporal_range(valid_from, valid_to)\n    return transaction_clock(row)" },
       }),
     );
 
@@ -176,7 +182,7 @@ describe("the evidence bar for CODE_VERIFIED", () => {
       "fetch",
       mockGithub({
         tree: { tree: [{ type: "blob", path: "src/a.py", size: 200 }] },
-        files: { "src/a.py": "def run():\n    # personalized pagerank here\n    pass" },
+        files: { "src/a.py": "def run():\n    # personalized pagerank here\n    return personalized_pagerank(g)" },
       }),
     );
 
@@ -229,7 +235,13 @@ describe("what a verdict cites, and what counts as a match", () => {
     );
 
     const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
-    expect(r.verdictReason).toContain("in a comment");
+    // This used to assert only that the reason *mentioned* the comment, while
+    // the outcome was still CODE_VERIFIED. Saying "this is prose" and grading it
+    // as code is the collapse, not the cure. The body here is `pass`: the file
+    // names the mechanism and never uses it.
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+    expect(r.verdictReason).toContain("comment or docstring");
+    expect(r.verdictReason).toContain("repo claim, not code evidence");
   });
 
   it("does not match a term inside a longer word", async () => {
@@ -336,5 +348,88 @@ describe("not-found is never confused with could-not-look", () => {
     const r = await inspectRepository("owner/repo", { phrases: ["term one", "term two"], terms: [] });
     expect(r.searchedTerms).toEqual(["term one", "term two"]);
     expect(r.filesEnumerated).toBe(1);
+  });
+});
+
+/**
+ * Found by hand, not by this suite — which is the point of writing it down.
+ *
+ * Running the real inspector against OSU-NLP-Group/HippoRAG returned
+ * CODE_VERIFIED on a phrase match at src/hipporag/HippoRAG.py:700. That line is
+ * "- Personalized PageRank based re-ranking": a bullet in the docstring of
+ * `retrieve`. The gate had already computed that the match was prose — it
+ * appended "(in a comment — prose mention, not an implementation site)" to its
+ * own reason — and returned CODE_VERIFIED anyway.
+ *
+ * Nothing here caught it because every existing case feeds the gate synthetic
+ * lines that are unambiguously code. A repository describing itself in a
+ * docstring is REPO_CLAIM on this project's ladder. Granting it CODE_VERIFIED
+ * is the same collapse as everywhere else: the distinction was computed,
+ * reported, and then not acted on.
+ */
+describe("a mechanism named only in prose is not code evidence", () => {
+  const DOCSTRING_ONLY = `class Retriever:
+    """Retrieval pipeline.
+
+    Steps:
+    - Personalized PageRank based re-ranking
+    - Return top-k passages
+    """
+
+    def retrieve(self, query):
+        return self.index.search(query)
+`;
+
+  it("refuses CODE_VERIFIED when the only phrase match is inside a docstring", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/retriever.py", size: 400 }] },
+        files: { "src/retriever.py": DOCSTRING_ONLY },
+      }),
+    );
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+    // The match is still recorded — we did find something, and saying otherwise
+    // would be the mirror-image lie.
+    expect(r.matches.length).toBeGreaterThan(0);
+    expect(r.verdictReason).toMatch(/comment or docstring/);
+    // Recorded as prose with nothing behind it — the field a reader checks.
+    expect(r.matches[0].corroboratingCode).toBeNull();
+    expect(describeInspection(r)).toMatch(/does not establish that no implementation exists/);
+  });
+
+  it("still grants CODE_VERIFIED for the same phrase at a real call site", async () => {
+    const REAL_CODE = `def rank(self, query):
+    scores = self.personalized_pagerank(query, self.graph)
+    return scores
+`;
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/rank.py", size: 400 }] },
+        files: { "src/rank.py": REAL_CODE },
+      }),
+    );
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_VERIFIED");
+    expect(r.verdictReason).toContain("src/rank.py");
+    expect(r.verdictReason).not.toMatch(/docstring/);
+  });
+
+  it("summarises a prose-only result without claiming nothing was found", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/retriever.py", size: 400 }] },
+        files: { "src/retriever.py": DOCSTRING_ONLY },
+      }),
+    );
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(describeInspection(r)).not.toMatch(/found no match/);
+    expect(describeInspection(r)).toMatch(/comment or docstring/);
   });
 });

@@ -43,7 +43,7 @@ The distinction it enforces everywhere:
 > **"we did not find it" is not "it is not there."**
 
 That sounds obvious. It was violated in four different subsystems of this codebase, and
-each time it looked like a completely different bug. [The whole story is below.](#the-one-bug-wearing-four-costumes)
+each time it looked like a completely different bug. [The whole story is below.](#the-one-bug-wearing-five-costumes)
 
 ---
 
@@ -133,15 +133,15 @@ Open http://localhost:3000, create a run, and watch the agents work. **Set a
 pnpm test
 ```
 
-477 tests. **No API key is needed for any of them** — nothing in the suite calls a
+480 tests. **No API key is needed for any of them** — nothing in the suite calls a
 model. Services are a different matter, and the numbers are exact because they are
 measured on every push:
 
 | what is running | tests passing |
 |---|---|
-| nothing at all | 388 |
-| PostgreSQL | 476 |
-| PostgreSQL + Redis | 477 |
+| nothing at all | 391 |
+| PostgreSQL | 475 |
+| PostgreSQL + Redis | 479 (+1 skipped by design) |
 
 So you can run most of the suite before touching Docker. If you see failures
 mentioning `@prisma/client did not initialize`, run `pnpm db:generate` once — under
@@ -212,12 +212,17 @@ mechanism-specific terms, matched in source that was actually fetched — and th
 must name file, line, symbol and matched term. Star counts are not evidence of anything
 and may not be cited as support.
 
+A match inside a comment or docstring does not count on its own. That is the
+repository describing itself, which is `REPO_CLAIM`. It is promoted only when a real
+line of code in the same file uses the mechanism, and then the *code* line is what
+gets cited — the comment was how the site was found, not the evidence.
+
 Full detail: [docs/EVIDENCE_CLASSES.md](docs/EVIDENCE_CLASSES.md).
 Pipeline internals: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
-## The one bug, wearing four costumes
+## The one bug, wearing five costumes
 
 Every serious defect found while building this was the same mistake in a new disguise.
 
@@ -243,8 +248,29 @@ entire history: 111 `unsupported`, **zero** `contradicts`. So everything memory 
 as "already failed" was merely unverified — including true statements the system was
 then told, run after run, had been tried and refuted.
 
+**In the gate itself** — found by hand, after all of the above were fixed. Running
+the inspector against a real repository returned `CODE_VERIFIED` on a phrase matched
+at `HippoRAG.py:700`. That line is `- Personalized PageRank based re-ranking`: a
+bullet in a docstring. The gate had *already computed* that the match was prose — it
+appended "(in a comment — prose mention, not an implementation site)" to its own
+reason — and returned `CODE_VERIFIED` anyway. It knew, said so out loud, and graded
+prose as code.
+
+Nothing in 477 passing tests caught it, because every fixture in the suite looked
+like `def f():` / `# personalized pagerank` / `pass`. The mechanism named in a
+comment, the body doing nothing. Those fixtures were written to test *other* things —
+depth, artifacts, reason strings — and in passing they encoded "a comment is enough"
+as the expected behaviour. The suite was not merely silent about the bug. It asserted
+it.
+
+A prose match now has to be corroborated by a line of real code in the same file
+using the mechanism, and the verdict cites *that* line. Same repository, after:
+`matched mechanism phrase "personalized pagerank" at src/hipporag/HippoRAG.py:2168 in
+run_ppr`. The implementation, not the advertisement.
+
 Absence of evidence is not evidence of absence. An agent that cannot hold that
-distinction will confidently hand you a negative result it never earned.
+distinction will confidently hand you a negative result it never earned — and, as the
+fifth case shows, a positive one too.
 
 ---
 
@@ -263,6 +289,13 @@ Public on purpose. See [Issues](../../issues).
 ---
 
 ## Credit where it is due
+
+You will see the name **ResearchOS** in the running application, in log lines and in
+the Docker container names. That was this project's working name and it is still what
+the code calls itself; `nullius` is the name it was published under. Renaming 42 files
+of UI copy to make a repository look tidier is not worth the risk of breaking
+something, so the inconsistency stays until there is a reason to touch those files
+anyway.
 
 This is a **derivative work** of
 [`arnavbathla/ai-scientist`](https://github.com/arnavbathla/ai-scientist) by Arnav
