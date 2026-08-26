@@ -39,6 +39,10 @@ const VERIFIED: MemoryRecordInput = {
   memoryType: "VERIFIED_EVIDENCE",
   content: "Isolation-test record: A and B must never cross-write.",
   sourceId: "isolation-test:1",
+  // A verifying class: these cases are about bank routing, not about
+  // evidence strength, and the write gate now refuses a VERIFIED_EVIDENCE
+  // record that rests on a source describing itself.
+  epistemicStatus: "CODE_VERIFIED",
 };
 
 function mockFetchSequence() {

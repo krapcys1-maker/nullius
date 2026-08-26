@@ -64,6 +64,30 @@ const PROCESS_MARKERS = [
   /\bresolve\s+(near-)?duplicate/i,
   /\bprovide\s+(measured|evidence|verification|code-level)/i,
   /\bconsolidat(e|ed|ing)\b.*\b(candidate|famil|duplicate)/i,
+  // [2026-08-26] A different register, missed by everything above. Every
+  // marker so far was derived from imperative task instructions ("ensure",
+  // "confirm", "select at most 3"). Run cmtaax6o2's CompletionAssessor wrote
+  // declarative gap statements instead, none of which matched, and all four
+  // were posted verbatim to OpenAlex, Crossref, PubMed and GitHub as query
+  // strings. Retrieval passes 6 through 13 fetched zero documents each.
+  // Taken word for word from that run's recommendation events:
+  //
+  //   "No explicit exclusion check against prohibited methods..."
+  //   "No candidate has been assigned a justified evidence class (...)"
+  //   "Explicitly determine whether zero candidates is the correct outcome
+  //    and document search coverage/source limitations"
+  //
+  // `^no\s+\w+` and not a bare /no/: "Non-lexical, embedding-based anchor
+  // fusion for Mode B..." is a real mechanism query from the same run and has
+  // to survive. Checked against it, not assumed.
+  /^no\s+\w+/i,
+  /\bexplicitly\s+(determine|screen|check|verify|document|assign)/i,
+  // This project's own evidence taxonomy. These identifiers exist nowhere but
+  // this codebase, so a literature search for one can only return nothing.
+  /\b(REPO_ARTIFACT_VERIFIED|CODE_VERIFIED|EXTERNAL_MEASURED|REPO_CLAIM|PAPER_CLAIM|EVIDENCE_NOT_VERIFIED)\b/,
+  /\bsearch\s+coverage\b/i,
+  /\bsource\s+limitations\b/i,
+  /\bhas\s+been\s+assigned\b/i,
 ];
 
 /**

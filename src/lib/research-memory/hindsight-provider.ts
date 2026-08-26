@@ -62,6 +62,9 @@ const API_PREFIX = "/v1/default";
 
 const NAMESPACE_BY_MEMORY_TYPE: Record<(typeof ALL_MEMORY_TYPES)[number], MemoryNamespace> = {
   VERIFIED_EVIDENCE: "research_verified",
+  // Its own namespace, not folded into research_verified: the whole point is
+  // that a recall can ask for one without silently getting the other.
+  SOURCE_CLAIM: "research_source_claims",
   NEGATIVE_EVIDENCE: "research_negative",
   FINAL_HYPOTHESIS: "research_hypotheses",
   REJECTED_HYPOTHESIS: "research_hypotheses",
@@ -522,6 +525,7 @@ function toRecallItem(raw: unknown, canonical: CanonicalRecordRow): RecallResult
   const scores = r.scores as { final?: number } | undefined;
   const record: MemoryRecord = {
     id: String(r.id ?? ""),
+    canonicalId: canonical.dedupHash,
     content: canonical.content ?? String(r.text ?? r.content ?? ""),
     memoryType: canonical.memoryType as MemoryRecord["memoryType"],
     timestamp: String(r.occurred_start ?? r.mentioned_at ?? new Date().toISOString()),

@@ -136,7 +136,10 @@ export async function ensureRunMemoryContext(runId: string, researchGoal: string
     await prisma.researchRunMemoryContext.create({
       data: {
         runId,
-        recordIds: result.items.map((i) => i.record.id),
+        // The canonical id, not the engine's. See MemoryRecord.canonicalId:
+        // storing the engine id made this column unjoinable and therefore
+        // useless for the only question it answers.
+        recordIds: result.items.map((i) => i.record.canonicalId ?? i.record.id),
         contextText,
         contextHash,
         tokenEstimate,
@@ -167,11 +170,12 @@ export async function getPriorMemoryContext(runId: string): Promise<string | nul
 export function formatPriorContext(items: RecallResultItem[], tokenBudget: number): string {
   const byType = (types: string[]) => items.filter((i) => types.includes(i.record.memoryType));
   const verified = byType(["VERIFIED_EVIDENCE"]);
+  const sourceClaims = byType(["SOURCE_CLAIM"]);
   const negative = byType(["NEGATIVE_EVIDENCE"]);
   const hypotheses = byType(["FINAL_HYPOTHESIS", "REJECTED_HYPOTHESIS"]);
   const openQuestions = byType(["OPEN_QUESTION"]);
   const other = items.filter(
-    (i) => !["VERIFIED_EVIDENCE", "NEGATIVE_EVIDENCE", "FINAL_HYPOTHESIS", "REJECTED_HYPOTHESIS", "OPEN_QUESTION"].includes(i.record.memoryType),
+    (i) => !["VERIFIED_EVIDENCE", "SOURCE_CLAIM", "NEGATIVE_EVIDENCE", "FINAL_HYPOTHESIS", "REJECTED_HYPOTHESIS", "OPEN_QUESTION"].includes(i.record.memoryType),
   );
 
   const section = (title: string, list: RecallResultItem[]) =>
@@ -197,6 +201,8 @@ export function formatPriorContext(items: RecallResultItem[], tokenBudget: numbe
   const parts = [
     PRIOR_CONTEXT_LABEL,
     section("PRIOR VERIFIED RESEARCH MEMORY", verified),
+    // Its own heading, worded so the model cannot read it as verification.
+    section("PRIOR SOURCE CLAIMS (a source describing itself — not verified)", sourceClaims),
     negativeSection("PRIOR NEGATIVE RESULTS", negative),
     section("PRIOR HYPOTHESES", hypotheses),
     section("OPEN QUESTIONS", openQuestions),
@@ -240,6 +246,9 @@ function reopenConditionForRefutation(
       : "a source at PAPER_CLAIM or above that supports the claim, or a measurement contradicting the cited one";
   return `Reopen if ${needed}. This negative rests on ${id} (${refutingClass}).`;
 }
+
+/** Mirrors write-gate.ts. Duplicated deliberately: the gate must be able to refuse what this builds, so the two are checked against each other by a test rather than sharing one constant that could drift with the rule it enforces. */
+const VERIFYING_EPISTEMIC_CLASSES = new Set<string>(["CODE_VERIFIED", "REPO_ARTIFACT_VERIFIED", "EXTERNAL_MEASURED", "AAMR_MEASURED"]);
 
 const FINAL_HYPOTHESIS_STATUSES = ["debated", "evolved", "selected"];
 
@@ -329,7 +338,17 @@ export function buildRunOutputRecords(input: RetainRunOutputsInput): MemoryRecor
     records.push({
       // A claim we looked for and could not support is an open question, not a
       // refutation. Only a source arguing against it earns NEGATIVE_EVIDENCE.
-      memoryType: isPositive ? "VERIFIED_EVIDENCE" : refutedBySource ? "NEGATIVE_EVIDENCE" : "OPEN_QUESTION",
+      memoryType: isPositive
+        ? // "supports" says a source backs the claim. It does not say anyone
+          // checked the source. Every positive this pipeline has ever written
+          // rested on a README or an abstract, and all 77 of them went into the
+          // bucket a later run reads as "PRIOR VERIFIED RESEARCH MEMORY".
+          VERIFYING_EPISTEMIC_CLASSES.has(negativeClass)
+          ? "VERIFIED_EVIDENCE"
+          : "SOURCE_CLAIM"
+        : refutedBySource
+          ? "NEGATIVE_EVIDENCE"
+          : "OPEN_QUESTION",
       content: isUnverified
         ? `Asserted but unverified against the sources searched: ${e.claim}`
         : isRefuted && !hasSource

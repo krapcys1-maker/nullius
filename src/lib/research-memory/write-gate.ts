@@ -30,12 +30,51 @@ export class WriteGateError extends Error {
   }
 }
 
+/**
+ * The classes that mean somebody checked, as opposed to somebody said. Read
+ * straight off the evidence ladder in docs/EVIDENCE_CLASSES.md: everything at
+ * or above EXTERNAL_MEASURED rests on an artifact a third party can re-open —
+ * a file and line, an eval script and its results, a measurement. REPO_CLAIM
+ * and PAPER_CLAIM rest on the source's own description of itself.
+ */
+const VERIFYING_CLASSES = new Set<string>([
+  "CODE_VERIFIED",
+  "REPO_ARTIFACT_VERIFIED",
+  "EXTERNAL_MEASURED",
+  "AAMR_MEASURED",
+]);
+
 export function validateWriteGate(record: MemoryRecordInput): WriteGateResult {
   if (!ALL_MEMORY_TYPES.includes(record.memoryType)) {
     return { allowed: false, reason: `memoryType "${record.memoryType}" is not in the write-gate allowlist` };
   }
   if (!record.content || record.content.trim().length === 0) {
     return { allowed: false, reason: "content is required and cannot be empty" };
+  }
+  // A bucket named VERIFIED_EVIDENCE must contain verified evidence.
+  //
+  // Audited 2026-08-26, by reading the rows rather than counting them: all 77
+  // VERIFIED_EVIDENCE records in the production bank carried an epistemic
+  // class that is not a verification — 55 PAPER_CLAIM, 22 REPO_CLAIM, zero
+  // CODE_VERIFIED, zero EXTERNAL_MEASURED. Every one of them was a paper's own
+  // abstract or a repository's own README, and every run since has been handed
+  // them under the prompt heading "PRIOR VERIFIED RESEARCH MEMORY".
+  //
+  // The same run that wrote "Memory entries store event_time and
+  // transaction_time per fact" as VERIFIED_EVIDENCE also wrote, as an open
+  // question, "does that repository actually implement this or only document
+  // it?" — the claim went in the verified bucket, the doubt went next to it.
+  //
+  // A repo claim is not worthless; it belongs in memory. It belongs as what it
+  // is. This does not delete the class, it stops it wearing the wrong label.
+  if (record.memoryType === "VERIFIED_EVIDENCE" && !VERIFYING_CLASSES.has(record.epistemicStatus ?? "")) {
+    return {
+      allowed: false,
+      reason:
+        `VERIFIED_EVIDENCE requires an epistemic class that actually verifies ` +
+        `(${[...VERIFYING_CLASSES].join(", ")}); got "${record.epistemicStatus ?? "none"}". ` +
+        `A source describing itself is a claim — store it as OPEN_QUESTION or with an honest class.`,
+    };
   }
   if (record.memoryType === "REJECTED_HYPOTHESIS" && !record.rejectionReason?.trim()) {
     return { allowed: false, reason: "REJECTED_HYPOTHESIS requires a non-empty rejectionReason" };

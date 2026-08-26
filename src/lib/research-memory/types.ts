@@ -15,9 +15,18 @@
  * future task explicitly enables and calls it.
  */
 
-/** What kind of durable claim this record represents. Only these 7 are ever written — see write-gate.ts. */
+/** What kind of durable claim this record represents. Only these are ever written — see write-gate.ts. */
 export type MemoryType =
   | "VERIFIED_EVIDENCE"
+  /**
+   * A source describing itself, or a paper asserting its own abstract, stored
+   * as what it is. Added 2026-08-26 after reading every row in the production
+   * bank: all 77 VERIFIED_EVIDENCE records carried PAPER_CLAIM or REPO_CLAIM,
+   * and every run since had been handed them under the heading "PRIOR VERIFIED
+   * RESEARCH MEMORY". They were not junk — they were mislabelled, and there
+   * was no correct label to give them.
+   */
+  | "SOURCE_CLAIM"
   | "NEGATIVE_EVIDENCE"
   | "FINAL_HYPOTHESIS"
   | "REJECTED_HYPOTHESIS"
@@ -27,6 +36,7 @@ export type MemoryType =
 
 export const ALL_MEMORY_TYPES: readonly MemoryType[] = [
   "VERIFIED_EVIDENCE",
+  "SOURCE_CLAIM",
   "NEGATIVE_EVIDENCE",
   "FINAL_HYPOTHESIS",
   "REJECTED_HYPOTHESIS",
@@ -66,6 +76,7 @@ export type EpistemicStatus =
 /** Logical namespace, expressed as a tag (see §Banks/namespaces) rather than a separate Hindsight bank. */
 export type MemoryNamespace =
   | "research_verified"
+  | "research_source_claims"
   | "research_negative"
   | "research_hypotheses"
   | "research_open_questions"
@@ -137,7 +148,17 @@ export interface MemoryRecordInput {
 
 /** A record as returned by the store — adds server-assigned fields. */
 export interface MemoryRecord extends MemoryRecordInput {
+  /** The indexing engine's own id for this memory. Opaque, engine-specific, and NOT joinable to anything in Postgres. */
   id: string;
+  /**
+   * This project's stable identity for the record — the canonical store's
+   * dedupHash. Added 2026-08-26: ResearchRunMemoryContext.recordIds had been
+   * storing `id` above, so across every run ever executed, 260 stored ids
+   * joined to 0 canonical rows. The column looked like provenance and could
+   * not answer the one question it existed for: which memories was this run
+   * actually given?
+   */
+  canonicalId?: string;
   timestamp: string;
   /** Filled in later, if some other record supersedes this one. Never set at write time by the author. */
   supersededBy?: string;

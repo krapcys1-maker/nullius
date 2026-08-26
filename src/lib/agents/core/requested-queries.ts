@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db/prisma";
+import { isProcessWork } from "./mechanism-terms";
 import { extractTopicTerms } from "@/lib/agents/scientist/relevance-gate";
 import { expandRequestedTopic } from "@/lib/agents/scientist/query-variants";
 
@@ -73,10 +74,45 @@ export function queryFormsFor(topic: string): string[] {
  * can accomplish anything. A recommendation whose queries are all in the
  * ToolCall log is spent, however recently it was emitted.
  */
+/**
+ * A follow-up request is only a search if a search engine could answer it.
+ *
+ * Read out of run cmtaax6o2 (2026-08-26) by comparing what agents asked for
+ * against what was actually sent to the providers. The requests included:
+ *
+ *   "No explicit exclusion check against prohibited methods and duplicate
+ *    rejected designs"
+ *   "No candidate has been assigned a justified evidence class
+ *    (REPO_ARTIFACT_VERIFIED, CODE_VERIFIED, EXTERNAL_MEASURED, ...)"
+ *   "Explicitly determine whether zero candidates is the correct outcome and
+ *    document search coverage/source limitations"
+ *
+ * Those are the CompletionAssessor correctly naming gaps in the run. They were
+ * then posted verbatim to OpenAlex, Crossref, PubMed and GitHub as query
+ * strings, which returned nothing, which the supervisor read as "still work to
+ * do", which scheduled another pass. Retrieval passes 6 through 13 of that run
+ * fetched zero documents each — not filtered out, never found — and the run
+ * spent sixteen of its twenty-six steps this way.
+ *
+ * It is the same mistake as run #3's `["failure", "exactly", "loss", "remedy",
+ * "evidence"]`: process vocabulary mistaken for mechanism vocabulary. That was
+ * fixed for code-inspection terms and for the recall query; the follow-up
+ * request path was left, because nothing had looked at what it actually sent.
+ *
+ * A gap statement is a real and useful signal — it just belongs in the
+ * assessor's verdict, not in a search box.
+ */
+function isSearchable(q: string): boolean {
+  return !isProcessWork(q);
+}
+
 export function hasPendingQueries(queries: unknown, executed: Set<string>): boolean {
   if (!Array.isArray(queries)) return false;
   return queries.some(
-    (q) => typeof q === "string" && queryFormsFor(q).some((form) => !executed.has(normalizeQuery(form))),
+    (q) =>
+      typeof q === "string" &&
+      isSearchable(q) &&
+      queryFormsFor(q).some((form) => !executed.has(normalizeQuery(form))),
   );
 }
 
@@ -109,6 +145,12 @@ export async function pendingRequestedQueries(
     if (!Array.isArray(qs)) continue;
     for (const q of qs) {
       if (typeof q !== "string") continue;
+      // Same gate as hasPendingQueries above, and it has to be here too: that
+      // one decides whether to schedule another pass, this one decides what
+      // the pass actually sends. Filtering in only one of them would either
+      // schedule a pass with nothing to search, or send prose the scheduler
+      // already knew was not a search.
+      if (!isSearchable(q)) continue;
       for (const asQuery of queryFormsFor(q)) {
         const norm = normalizeQuery(asQuery);
         if (!norm || seen.has(norm) || alreadyRun.has(norm)) continue;

@@ -21,6 +21,10 @@ const RECORD: MemoryRecordInput = {
   memoryType: "VERIFIED_EVIDENCE",
   content: "Index-sync test record.",
   sourceId: "index-sync-test:1",
+  // A verifying class: these cases are about bank routing, not about
+  // evidence strength, and the write gate now refuses a VERIFIED_EVIDENCE
+  // record that rests on a source describing itself.
+  epistemicStatus: "CODE_VERIFIED",
 };
 
 function setFlags(enabled: boolean, indexSync: boolean) {

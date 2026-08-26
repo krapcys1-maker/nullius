@@ -205,7 +205,13 @@ describe("retainRunOutputs", () => {
     const memoryTypes = safeRetainMock.mock.calls.map((c) => c[1].memoryType);
     expect(memoryTypes).toContain("RUN_SUMMARY");
     expect(memoryTypes).toContain("FINAL_HYPOTHESIS");
-    expect(memoryTypes).toContain("VERIFIED_EVIDENCE");
+    // [2026-08-26] SOURCE_CLAIM, not VERIFIED_EVIDENCE. "supports" means a
+    // source backs the claim; it does not mean anyone checked the source. Read
+    // straight off the production bank that day: all 77 VERIFIED_EVIDENCE
+    // records carried PAPER_CLAIM or REPO_CLAIM, and every run since had been
+    // handed them under the heading "PRIOR VERIFIED RESEARCH MEMORY".
+    expect(memoryTypes).toContain("SOURCE_CLAIM");
+    expect(memoryTypes).not.toContain("VERIFIED_EVIDENCE");
     expect(memoryTypes).toContain("NEGATIVE_EVIDENCE"); // from "contradicts" only
     expect(memoryTypes).toContain("OPEN_QUESTION");
 
@@ -270,7 +276,7 @@ describe("retainRunOutputs", () => {
     getProviderMock.mockReturnValue(FAKE_PROVIDER);
     safeRetainMock.mockResolvedValue({ id: "x", deduped: false });
     await retainRunOutputs(baseInput);
-    const verified = safeRetainMock.mock.calls.find((c) => c[1].memoryType === "VERIFIED_EVIDENCE")![1];
+    const verified = safeRetainMock.mock.calls.find((c) => c[1].memoryType === "SOURCE_CLAIM")![1];
     expect(verified.sourceId).toBe("10.1/a");
   });
 });

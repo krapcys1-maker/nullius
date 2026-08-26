@@ -55,9 +55,12 @@ describe("a negative must say what would overturn it", () => {
   });
 
   it("leaves the positive categories alone", () => {
-    // The requirement is about negatives. Demanding it everywhere would make
-    // every write path carry a field most of them cannot honestly fill.
-    expect(validateWriteGate(base({ memoryType: "VERIFIED_EVIDENCE" })).allowed).toBe(true);
+    // The reopen requirement is about negatives. Demanding it everywhere would
+    // make every write path carry a field most of them cannot honestly fill.
+    // VERIFIED_EVIDENCE now needs a verifying class for a separate reason —
+    // see the bucket-name suite below — so it is passed one here rather than
+    // dropped from this case.
+    expect(validateWriteGate(base({ memoryType: "VERIFIED_EVIDENCE", epistemicStatus: "CODE_VERIFIED" })).allowed).toBe(true);
     expect(validateWriteGate(base({ memoryType: "OPEN_QUESTION" })).allowed).toBe(true);
     expect(validateWriteGate(base({ memoryType: "RUN_SUMMARY" })).allowed).toBe(true);
   });
@@ -153,5 +156,70 @@ describe("the condition reaches the prompt, not just the store", () => {
 
     expect(text).toContain("An older negative with no condition.");
     expect(text).not.toContain("REOPEN IF");
+  });
+});
+
+/**
+ * Found by reading all 345 rows in the production bank on 2026-08-26, not by
+ * any test: every single one of the 77 VERIFIED_EVIDENCE records carried a
+ * class that is not a verification — 55 PAPER_CLAIM, 22 REPO_CLAIM, zero
+ * CODE_VERIFIED, zero EXTERNAL_MEASURED. Every run since had been handed them
+ * under the prompt heading "PRIOR VERIFIED RESEARCH MEMORY".
+ *
+ * The same run wrote "Memory entries store event_time and transaction_time per
+ * fact" as verified evidence and, minutes later, "does that repository
+ * actually implement this or only document it?" as an open question.
+ */
+describe("a bucket named verified must contain verified things", () => {
+  it("refuses VERIFIED_EVIDENCE resting on a repository describing itself", () => {
+    const r = validateWriteGate({
+      memoryType: "VERIFIED_EVIDENCE",
+      content: "Memory entries store event_time and transaction_time per fact.",
+      epistemicStatus: "REPO_CLAIM",
+    });
+
+    expect(r.allowed).toBe(false);
+    expect(r.reason).toContain("actually verifies");
+  });
+
+  it("refuses it for a paper's own abstract too", () => {
+    expect(
+      validateWriteGate({ memoryType: "VERIFIED_EVIDENCE", content: "x", epistemicStatus: "PAPER_CLAIM" }).allowed,
+    ).toBe(false);
+  });
+
+  it("admits it when something was actually read", () => {
+    for (const cls of ["CODE_VERIFIED", "REPO_ARTIFACT_VERIFIED", "EXTERNAL_MEASURED", "AAMR_MEASURED"] as const) {
+      expect(validateWriteGate({ memoryType: "VERIFIED_EVIDENCE", content: "x", epistemicStatus: cls }).allowed).toBe(true);
+    }
+  });
+
+  it("routes a supported-but-unverified claim to SOURCE_CLAIM, not silently upward", () => {
+    const records = buildRunOutputRecords({
+      runId: "run-1",
+      researchGoal: "g",
+      topHypotheses: [],
+      evidence: [
+        { hypothesisId: "h1", claim: "INITE Brain stores event_time and transaction_time", supportType: "supports", source: { url: "https://github.com/inite-ai/inite-brain-service" } },
+      ],
+      openQuestions: [],
+      runSummary: "s",
+    } as never);
+
+    const claim = records.find((r) => r.memoryType === "SOURCE_CLAIM");
+    expect(claim?.memoryType).toBe("SOURCE_CLAIM");
+    expect(claim?.epistemicStatus).toBe("REPO_CLAIM");
+    // And the producer must not emit what its own gate would reject.
+    expect(validateWriteGate(claim!).allowed).toBe(true);
+  });
+
+  it("shows source claims under a heading that cannot be read as verification", () => {
+    const text = formatPriorContext(
+      [{ record: { id: "1", memoryType: "SOURCE_CLAIM", content: "INITE Brain stores two clocks." }, score: 1 } as never],
+      4000,
+    );
+
+    expect(text).toContain("not verified");
+    expect(text).not.toContain("PRIOR VERIFIED RESEARCH MEMORY");
   });
 });
