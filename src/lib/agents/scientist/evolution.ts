@@ -28,13 +28,24 @@ const EvolveSchema = z.object({
   ).min(1),
 });
 
+type EvolutionDecline = "budget_exhausted" | "no_candidates";
+
 export async function runEvolution(
   ctx: AgentInvocation,
-): Promise<AgentExecResult<{ evolvedCount: number; ids: string[] }>> {
+): Promise<AgentExecResult<{ evolvedCount: number; ids: string[]; declinedReason?: EvolutionDecline }>> {
+  // Both early returns below are correct completions, not malfunctions: the
+  // run's own state left nothing eligible to evolve. verification.ts used to
+  // read only `evolved.length === 0` after the fact and could not distinguish
+  // this from an agent that tried and produced nothing — three consecutive
+  // supervisor-triggered attempts (state does not change between them, so
+  // every retry reaches the same branch) fingerprint identically and trip the
+  // deterministic-failure circuit breaker (observed 2026-08-27, run
+  // cmtb128rq…: EvolutionAgent, 3 consecutive, run ended at 8/26 steps). The
+  // sentinel carries the reason through so verification can tell them apart.
   const remaining = await remainingBudget(ctx.run.id, ctx.run.maxHypotheses);
   if (remaining <= 0) {
     return {
-      output: { evolvedCount: 0, ids: [] },
+      output: { evolvedCount: 0, ids: [], declinedReason: "budget_exhausted" },
       summary: "Hypothesis budget exhausted; cannot evolve new ones.",
     };
   }
@@ -44,7 +55,10 @@ export async function runEvolution(
     take: 6,
   });
   if (top.length === 0) {
-    return { output: { evolvedCount: 0, ids: [] }, summary: "No hypotheses available to evolve." };
+    return {
+      output: { evolvedCount: 0, ids: [], declinedReason: "no_candidates" },
+      summary: "No hypotheses available to evolve.",
+    };
   }
 
   const provider = ModelRouter.for("hypothesisEvolution");

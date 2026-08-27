@@ -501,7 +501,7 @@ async function runAndCommit(
       task: { id: task.id, runId: run.id, sessionId: session.id },
       signal,
     });
-    const verifier = await verifyTask(run.id, task.id, agentName);
+    const verifier = await verifyTask(run.id, task.id, agentName, result as { output?: unknown } | undefined);
     if (!verifier.passed) {
       const classified = classifyVerificationFailure(verifier.reason, agentName);
       await failTask(task.id, verifier.reason, {

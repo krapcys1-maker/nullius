@@ -37,14 +37,31 @@ interface EloMap {
  */
 export async function runRanking(
   ctx: AgentInvocation,
-): Promise<AgentExecResult<{ debates: number; ranked: number }>> {
+): Promise<AgentExecResult<{ debates: number; ranked: number; declinedReason?: "insufficient_candidates" }>> {
   const candidates = await prisma.hypothesis.findMany({
     where: { runId: ctx.run.id, status: { in: ["clustered", "generated", "evolved", "selected"] } },
     orderBy: { overallScore: "desc" },
     take: MAX_HYPOTHESES_FOR_TOURNEY,
   });
   if (candidates.length < 2) {
-    return { output: { debates: 0, ranked: 0 }, summary: "Not enough hypotheses to rank." };
+    // A correct completion, not a malfunction: fewer than two hypotheses are
+    // currently eligible to re-rank. isRankingStale() re-triggers this agent
+    // whenever fresh evidence lands, using a wholly different test (evidence
+    // timestamps) from the one that decides eligibility here (hypothesis
+    // status). The two can legitimately disagree — evidence arrived, nothing
+    // new was generated or evolved to rank against it — and every such
+    // re-trigger reaches this same branch, producing the identical
+    // "Ranking produced no debate rounds" verification failure each time.
+    // classifyVerificationFailure() fingerprints every verification failure as
+    // deterministic, so three of these in a row look exactly like the agent
+    // being broken and the circuit breaker stops the run (observed 2026-08-27,
+    // run cmtaz4a4a…: RankingAgent, 3 consecutive, run ended at 19/26 steps).
+    // The sentinel lets verification.ts tell "nothing to do" from "tried and
+    // failed" apart, which candidates.length alone cannot.
+    return {
+      output: { debates: 0, ranked: 0, declinedReason: "insufficient_candidates" },
+      summary: "Not enough hypotheses to rank.",
+    };
   }
 
   // Initial Elo: each hypothesis starts at ELO_INITIAL, OR reuse latest Ranking row Elo if exists.

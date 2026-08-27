@@ -7,10 +7,22 @@ export interface VerifyResult {
 }
 
 /**
+ * An agent's own completion output, when it is available. Most verifiers
+ * re-derive everything from durable rows and never need this — it exists for
+ * the handful of agents whose own return value is the only place a legitimate
+ * "nothing to do" decision is recorded. Before this, that decision was
+ * discarded before verification ever ran (harness.ts only persists a task's
+ * output when verification *passes*), so a correct completion with a
+ * zero-producing outcome was structurally indistinguishable from a
+ * malfunction — see RankingAgent/EvolutionAgent below.
+ */
+export type TaskOutput = { output?: unknown } | undefined;
+
+/**
  * Per-agent verification predicates. The harness will refuse to mark a task
  * completed if its predicate returns passed=false.
  */
-export const VERIFIERS: Record<string, (runId: string, taskId: string) => Promise<VerifyResult>> = {
+export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: TaskOutput) => Promise<VerifyResult>> = {
   InitializerAgent: async (runId) => {
     const memCount = await prisma.agentMemory.count({
       where: { runId, memoryType: { in: ["objective", "plan", "decision"] } },
@@ -116,12 +128,19 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string) => Promis
     return { passed: true, reason: "ok", details: { evidence: evid } };
   },
 
-  RankingAgent: async (runId, taskId) => {
+  RankingAgent: async (runId, taskId, result) => {
     const debates = await prisma.debateRound.count({
       where: { runId, createdAt: { gte: await taskStartTime(taskId) } },
     });
     const rankings = await prisma.ranking.count({ where: { runId } });
     if (debates === 0) {
+      // Only the exact sentinel counts — a bare zero does not. Every attempt
+      // that reaches the debate loop and has every pairing throw still lands
+      // here with debates===0 and no sentinel, and that IS a real failure.
+      const declined = (result?.output as { declinedReason?: string } | undefined)?.declinedReason;
+      if (declined === "insufficient_candidates") {
+        return { passed: true, reason: "Fewer than two hypotheses are currently eligible to re-rank.", details: { declined } };
+      }
       return { passed: false, reason: "Ranking produced no debate rounds." };
     }
     if (rankings === 0) {
@@ -130,7 +149,7 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string) => Promis
     return { passed: true, reason: "ok", details: { debates, rankings } };
   },
 
-  EvolutionAgent: async (runId, taskId) => {
+  EvolutionAgent: async (runId, taskId, result) => {
     const evolved = await prisma.hypothesis.findMany({
       where: {
         runId,
@@ -139,6 +158,10 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string) => Promis
       select: { id: true, parentHypothesisIds: true, status: true },
     });
     if (evolved.length === 0) {
+      const declined = (result?.output as { declinedReason?: string } | undefined)?.declinedReason;
+      if (declined === "budget_exhausted" || declined === "no_candidates") {
+        return { passed: true, reason: `Evolution declined: ${declined}.`, details: { declined } };
+      }
       return { passed: false, reason: "Evolution produced no new hypotheses." };
     }
     const withParents = evolved.filter(
@@ -175,8 +198,8 @@ async function taskStartTime(taskId: string): Promise<Date> {
   return t?.startedAt ?? t?.createdAt ?? new Date(Date.now() - 1000 * 60 * 60 * 24);
 }
 
-export async function verifyTask(runId: string, taskId: string, agentName: string): Promise<VerifyResult> {
+export async function verifyTask(runId: string, taskId: string, agentName: string, result?: TaskOutput): Promise<VerifyResult> {
   const fn = VERIFIERS[agentName];
   if (!fn) return { passed: true, reason: "no verifier registered" };
-  return fn(runId, taskId);
+  return fn(runId, taskId, result);
 }
