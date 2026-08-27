@@ -582,4 +582,34 @@ describe("a run that has stopped learning stops buying", () => {
     // would turn "we stopped learning" into "we produced nothing".
     expect(["schedule", "assess_completion", "final_report", "complete"]).toContain(action.kind);
   });
+
+  it("actually reaches the stagnation check on every decision", async () => {
+    // The gap V6 exposed. The replay test in stagnation-supervisor.test.ts
+    // proves detectStagnation() reads a real trajectory correctly; it never
+    // touches pickNextAction, so it would pass unchanged if the call were
+    // deleted from the supervisor entirely. When the run emitted zero
+    // stagnation_detected events, nothing in the suite could distinguish
+    // "detector wrong" from "detector never consulted".
+    vi.mocked(assessRunStagnation).mockClear();
+    stubCounts({ init: 1, lit: 1 });
+
+    await pickNextAction(baseRun, baseSession);
+
+    expect(assessRunStagnation).toHaveBeenCalledTimes(1);
+    expect(assessRunStagnation).toHaveBeenCalledWith(baseRun.id);
+  });
+
+  it("records the verdict where a human can find it afterwards", async () => {
+    // Not just "does it disable agents" — the run has to leave a trace. V6's
+    // whole diagnosis rested on being able to count these rows.
+    const { emitEvent } = await import("@/lib/agents/core/events");
+    vi.mocked(emitEvent).mockClear();
+    vi.mocked(assessRunStagnation).mockResolvedValueOnce(stagnant as never);
+    stubCounts({ init: 1, lit: 1 });
+
+    await pickNextAction(baseRun, baseSession);
+
+    const calls = vi.mocked(emitEvent).mock.calls.map((c) => c[0].eventType);
+    expect(calls).toContain("stagnation_detected");
+  });
 });

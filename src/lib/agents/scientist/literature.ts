@@ -14,6 +14,7 @@ import { isLikelyBiomedical, allocateSourceQuotas } from "./retrieval-policy";
 import { filterByRelevance } from "./relevance-gate";
 import { assessSourceCoverage, type RetrievalPassRecord } from "@/lib/agents/core/source-coverage";
 import { pendingRequestedQueries } from "@/lib/agents/core/requested-queries";
+import { isProcessWork } from "@/lib/agents/core/mechanism-terms";
 
 interface LitRetrievalOutput {
   retrieved: number;
@@ -53,6 +54,21 @@ export const LIT_SOURCES: SourceId[] = ["pubmed", "openalex", "crossref", "githu
  * issuing unlimited API calls.
  */
 export const MAX_QUERIES_PER_PASS = 20;
+
+/**
+ * Last-resort shortening for a query the process-work filter rejected only for
+ * being long — a research goal used as its own query, typically. Keeps the
+ * opening clause, which carries the topic, and drops the instructions that
+ * follow it. Better than sending 2000 characters to four search APIs, and much
+ * better than sending nothing.
+ */
+function toShortQuery(q: string): string {
+  const firstSentence = (q.split(/[.\n]/)[0] ?? "").trim();
+  const head = firstSentence.length > 0 ? firstSentence : q;
+  if (head.length <= 200) return head;
+  const cut = head.lastIndexOf(" ", 200);
+  return head.slice(0, cut > 0 ? cut : 200);
+}
 
 /**
  * LiteratureRetrievalAgent
@@ -102,7 +118,35 @@ export async function runLiteratureRetrieval(ctx: AgentInvocation): Promise<Agen
   // below, and it lets the opening plan crowd the follow-ups out of
   // MAX_QUERIES_PER_PASS. A first pass has an empty log, so nothing is lost.
   const freshPlanQueries = planQueries.filter((q) => !alreadyRun.has(q.toLowerCase().trim()));
-  const queries = [...new Set([...requestedQueries, ...freshPlanQueries])].slice(0, MAX_QUERIES_PER_PASS);
+  // The last gate before anything reaches a search engine, and deliberately a
+  // second one: pendingRequestedQueries() already drops process prose on the
+  // way in, and run cmtairyfb (V6, 2026-08-27) still executed three of these:
+  //
+  //   "Classify each surviving candidate with one evidence class from
+  //    REPO_ARTIFACT_VERIFIED, CODE_VERIFIED, ..."
+  //   "Produce final zero candidates if no candidate reaches CODE_VERIFIED..."
+  //
+  // isProcessWork() recognises all three — one contains REPO_ARTIFACT_VERIFIED,
+  // which is literally in its marker list — so detection was never the problem.
+  // They are absent from the run's 15-query retrieval plan, so they arrived by
+  // some path neither of the two request-side filters covers.
+  //
+  // Rather than hunt that path, filter where every query converges regardless
+  // of origin. A query that cannot be answered by a search engine has no
+  // business being sent to four of them, whatever produced it.
+  const candidates = [...new Set([...requestedQueries, ...freshPlanQueries])];
+  const searchable = candidates.filter((q) => !isProcessWork(q));
+  // Filtering everything out is not the same as having nothing to search, and
+  // treating it that way would replace one silent failure with another.
+  //
+  // isProcessWork() also rejects anything over MAX_QUERY_CHARS, on the sound
+  // grounds that a 200-character "query" is an instruction. But when a run has
+  // no retrieval plan, planQueries falls back to the research goal itself,
+  // which is long by nature — so the filter ate the only query and the pass
+  // searched nothing. Caught by tests/relevance-gate.test.ts within minutes of
+  // the filter being added; it would have looked exactly like the starvation
+  // the filter was written to cure.
+  const queries = (searchable.length > 0 ? searchable : candidates.map(toShortQuery)).slice(0, MAX_QUERIES_PER_PASS);
 
   const attempted: string[] = [];
   const failures: { source: string; message: string }[] = [];
