@@ -13,6 +13,21 @@ export const CompletionSchema = z.object({
   isComplete: z.boolean(),
   confidenceScore: z.number().min(0).max(1),
   missingWork: z.array(z.string()).default([]),
+  // Kept separate from missingWork, not filtered out of it. missingWork's
+  // prompt gives no hint of what it is for beyond "what's still missing", so
+  // the model fills it with whatever is on its own checklist — including
+  // items that are literally the checklist's own wording ("Final report will
+  // include references, falsification criteria..." became the query "Final
+  // report including references, falsification criteria, limitations, open
+  // questions, and final recommendation" verbatim, run cmtf8woru…,
+  // 2026-08-30). isProcessWork() runs on this field's items too as
+  // defense-in-depth, but asking the model to name the two kinds of "missing"
+  // separately, with an explicit description of what belongs in each, is the
+  // actual fix — a regex can only ever recognize phrasings it has already
+  // seen (nine registers of this bug across this project's history: see
+  // mechanism-terms.ts), the model does not have that limitation if the
+  // prompt tells it what the distinction is.
+  externalKnowledgeGaps: z.array(z.string()).default([]),
   blockers: z.array(z.string()).default([]),
   recommendedNextTasks: z
     .array(
@@ -126,11 +141,29 @@ export async function runCompletionAssessment(
       .map((h) => `  - ${h.title} (score=${h.overallScore.toFixed(2)}, status=${h.status})`)
       .join("\n"),
     "",
+    "IMPORTANT — missingWork vs externalKnowledgeGaps: these are two different",
+    "kinds of \"still missing\" and must not be mixed.",
+    "  missingWork: internal steps for THIS PIPELINE to perform on its own",
+    "    data — e.g. 'Run one more evolution pass', 'Resolve the 2",
+    "    contradictory evidence rows', 'Verify each candidate meets the",
+    "    evidence bar', 'Final report will include references and",
+    "    falsification criteria'. These are checklist/process items. They are",
+    "    NEVER sent to a search engine — do not phrase them as search topics.",
+    "  externalKnowledgeGaps: facts, systems, or code that do not yet exist in",
+    "    this run's evidence and must be found in outside literature or code",
+    "    repositories. Each item must be a SHORT (2-8 word) topic phrase, the",
+    "    way you would type it into a search box — e.g. 'bitemporal knowledge",
+    "    graph agent memory', 'SeCom repository source code'. Never an",
+    "    instruction, a full sentence, or anything about this run's own",
+    "    hypotheses/evidence/report/candidates. If nothing external is",
+    "    missing, return an empty array.",
+    "",
     "Schema:",
     `{
   "isComplete": true | false,
   "confidenceScore": 0-1,
   "missingWork": ["..."],
+  "externalKnowledgeGaps": ["short search topic", "..."],
   "blockers": ["..."],
   "recommendedNextTasks": [{ "agent": "LiteratureRetrievalAgent" | "GenerationAgent" | "VerificationAgent" | "RankingAgent" | "EvolutionAgent" | "ReflectionAgent" | "DomainRetrievalAgent" | "ProximityAgent", "reason": "..." }],
   "rationale": "..."
@@ -212,13 +245,14 @@ export async function runCompletionAssessment(
   // actually missing — so the pass re-ran the opening plan. Carrying the
   // statements through as queries makes the gap drive the search, matching
   // what ReflectionAgent and ProximityAgent already do.
-  // Only genuine knowledge gaps become searches. Validation run #3 issued
-  // "Select at most 3 final candidates...", "Assign explicit evidence class..."
-  // and "Confirm all enabled sources were queried" as literature queries —
-  // which is what retrieved a cardiology paper about selecting candidates for
-  // heart-failure therapy. Process work is work for the pipeline to do, not
-  // information for it to find.
-  const knowledgeGaps = finalData.missingWork.filter((m) => !isProcessWork(m));
+  // Source is externalKnowledgeGaps, not missingWork: the prompt now asks for
+  // these separately and describes the difference explicitly, instead of
+  // asking the model for one generic "what's missing" list and hoping its own
+  // process todos ("Final report will include references...") don't end up
+  // in it. isProcessWork() stays as defense-in-depth for whatever slips past
+  // the prompt anyway — see mechanism-terms.ts for the run history this
+  // filter is built from.
+  const knowledgeGaps = finalData.externalKnowledgeGaps.filter((m) => !isProcessWork(m));
 
   const recommendations =
     !finalData.isComplete && knowledgeGaps.length > 0
