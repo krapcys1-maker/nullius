@@ -328,3 +328,69 @@ export async function assessSourceCoverage(run: {
 export function providersNeedingRetrieval(coverage: ProviderCoverage[]): SourceId[] {
   return coverage.filter((c) => c.required && c.enabled && !c.completed).map((c) => c.provider);
 }
+
+/**
+ * What the run concluded about one specific target — a single failure mode,
+ * sub-question, or whatever the goal enumerates.
+ *
+ * The run-level verdict gate above only fires on a run-level no-candidate
+ * verdict, and a run that found something anywhere does not have one. Run
+ * cmtfahu4h (V12, 2026-08-30) proposed CANDIDATES_FOUND on the strength of a
+ * single candidate for failure mode B, so the gate stood down — and the report
+ * went on to assert, in its unresolvedGaps prose, "No candidate for
+ * assistant-turn representation loss (A) with required evidence" and the same
+ * for C. Those are two no-candidate claims about the world. Every GitHub
+ * search in that run had returned HTTP 401, so nothing had actually been
+ * determined about A or C at all.
+ *
+ * One positive finding was laundering two unexamined negatives. Making the
+ * per-target conclusions structured, rather than prose inside a gap list, is
+ * what lets the same coverage rule apply to each of them — the fix that
+ * worked for the query leak, applied here: ask for the distinction as data
+ * instead of trying to detect it in a sentence.
+ */
+export const TARGET_OUTCOMES = [
+  "CANDIDATE_FOUND",
+  "NO_CANDIDATE_FOUND",
+  /** Assigned by the gate, never proposed by the model. */
+  "INCONCLUSIVE_COVERAGE",
+] as const;
+
+export type TargetOutcome = (typeof TARGET_OUTCOMES)[number];
+
+export interface TargetFinding {
+  /** The specific thing asked about, e.g. "A: assistant-turn representation loss". */
+  target: string;
+  outcome: TargetOutcome;
+  rationale: string;
+  /** Set by the gate when it downgrades a negative it could not support. */
+  gatedFrom?: TargetOutcome;
+  /** Why the gate downgraded it — the concrete coverage gap. */
+  gatedReason?: string;
+}
+
+/**
+ * Downgrades every "we found nothing for this target" to "we could not
+ * determine this" when the sources that would have decided it were never
+ * successfully searched.
+ *
+ * Positive findings pass through untouched: finding something despite a
+ * coverage hole is still a genuine finding, and the hole can only have cost
+ * us more, not invented what we already hold. Only the negatives are
+ * unsupportable, and only they are rewritten.
+ *
+ * Pure, so it is tested directly rather than by running a 45-minute pipeline.
+ */
+export function gateTargetFindings(findings: TargetFinding[], coverage: CoverageAssessment): TargetFinding[] {
+  if (coverage.complete) return findings;
+  return findings.map((f) =>
+    f.outcome === "NO_CANDIDATE_FOUND"
+      ? {
+          ...f,
+          outcome: "INCONCLUSIVE_COVERAGE" as const,
+          gatedFrom: "NO_CANDIDATE_FOUND" as const,
+          gatedReason: coverage.gapSummary,
+        }
+      : f,
+  );
+}

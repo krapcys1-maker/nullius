@@ -5,7 +5,7 @@ import { runAgentJson } from "@/lib/agents/core/prompt";
 import { writeMemory } from "@/lib/agents/core/memory";
 import { emitEvent } from "@/lib/agents/core/events";
 import { retainRunOutputs } from "@/lib/research-memory/pipeline-bridge";
-import { assessSourceCoverage } from "@/lib/agents/core/source-coverage";
+import { assessSourceCoverage, gateTargetFindings, type TargetFinding } from "@/lib/agents/core/source-coverage";
 import { buildClaimLedger, renderClaimLedger } from "@/lib/agents/core/claim-ledger";
 import type { AgentInvocation, AgentExecResult } from "./context";
 
@@ -79,6 +79,25 @@ const ReportSchema = z.object({
       "EVIDENCE_NOT_VERIFIED",
     ])
     .default("NO_CANDIDATES_IN_SEARCHED_SOURCES"),
+  /**
+   * One conclusion per thing the goal actually asked about.
+   *
+   * candidateVerdict is a single run-level value, so a run that found one
+   * candidate reports CANDIDATES_FOUND and the coverage gate — which only
+   * fires on run-level no-candidate verdicts — stands down. Any per-target
+   * negatives then ride along unexamined inside unresolvedGaps prose, which
+   * is exactly what happened in run cmtfahu4h. Asking for them as data is
+   * what lets gateTargetFindings() apply the same rule to each one.
+   */
+  targetFindings: z
+    .array(
+      z.object({
+        target: z.string().min(3),
+        outcome: z.enum(["CANDIDATE_FOUND", "NO_CANDIDATE_FOUND"]),
+        rationale: z.string().min(10),
+      }),
+    )
+    .default([]),
 });
 
 export type CandidateVerdict = z.infer<typeof ReportSchema>["candidateVerdict"];
@@ -251,7 +270,10 @@ export async function runMetaReview(
       "whenItMayHurt": ["where it should degrade or backfire"]
     }
   ],
-  "candidateVerdict": "CANDIDATES_FOUND | NO_CANDIDATES_IN_SEARCHED_SOURCES | ZERO_QUALIFYING_CANDIDATES | INCOMPLETE_SOURCE_COVERAGE | RETRIEVAL_FAILED | EVIDENCE_NOT_VERIFIED"
+  "candidateVerdict": "CANDIDATES_FOUND | NO_CANDIDATES_IN_SEARCHED_SOURCES | ZERO_QUALIFYING_CANDIDATES | INCOMPLETE_SOURCE_COVERAGE | RETRIEVAL_FAILED | EVIDENCE_NOT_VERIFIED",
+  "targetFindings": [
+    { "target": "the specific thing asked about", "outcome": "CANDIDATE_FOUND | NO_CANDIDATE_FOUND", "rationale": "..." }
+  ]
 }`,
     "",
     "Return ONLY the JSON object.",
@@ -291,6 +313,29 @@ export async function runMetaReview(
       : "INCOMPLETE_SOURCE_COVERAGE"
     : proposedVerdict;
 
+  // The same coverage rule, applied per target. The run-level gate above
+  // cannot reach these: it only fires on a run-level no-candidate verdict,
+  // and a run holding one candidate does not have one.
+  // `?? []` because the schema default only applies to parsed model output;
+  // anything constructing this data by hand (tests, a replayed report, an
+  // older persisted payload) can legitimately omit the field.
+  const targetFindings = gateTargetFindings(data.targetFindings ?? [], coverage);
+  const gatedTargets = targetFindings.filter((t) => t.gatedFrom);
+  if (gatedTargets.length > 0) {
+    await emitEvent({
+      runId: run.id,
+      sessionId: ctx.session.id,
+      taskId: ctx.task.id,
+      agentName: "MetaReviewAgent",
+      eventType: "info",
+      title: `${gatedTargets.length} per-target negative(s) downgraded to inconclusive`,
+      message:
+        `Source coverage is incomplete (${coverage.gapSummary}), so "no candidate found" could not be ` +
+        `supported for: ${gatedTargets.map((t) => t.target).join("; ")}.`,
+      payload: { gatedTargets, gapSummary: coverage.gapSummary },
+    });
+  }
+
   if (verdictOverridden) {
     await emitEvent({
       runId: run.id,
@@ -321,6 +366,7 @@ export async function runMetaReview(
     finalVerdict,
     verdictOverridden,
     proposedVerdict,
+    targetFindings,
   });
 
   const report = await prisma.finalReport.create({
@@ -332,6 +378,9 @@ export async function runMetaReview(
       json: {
         ...data,
         candidateVerdict: finalVerdict,
+        // The gated list, never the model's raw one — persisting what it
+        // proposed would put ungated negatives back into the record.
+        targetFindings,
         verdictOverride: verdictOverridden ? { proposedVerdict, reason: coverage.gapSummary } : null,
         sourceCoverage: coverage,
         claimLedger,
@@ -441,6 +490,16 @@ Verdict discipline (candidateVerdict):
 Never claim absence of evidence of a class you did not search for. The "Source coverage" block in
 the prompt tells you exactly which providers ran; respect it.
 
+Per-target findings (targetFindings):
+- One entry per distinct thing the goal asks about — each failure mode, each sub-question. If the
+  goal names three, return three entries, even when the answer is the same for all of them.
+- outcome is CANDIDATE_FOUND or NO_CANDIDATE_FOUND for that target alone. Judge each target on its
+  own evidence; a candidate for one target says nothing about the others.
+- Do NOT put "no candidate for X" statements in unresolvedGaps. That list is for gaps in the work
+  itself. A conclusion about a target belongs here, where coverage can be checked against it —
+  a negative you assert here is downgraded automatically to INCONCLUSIVE_COVERAGE if the sources
+  that would have decided it never ran.
+
 Mechanism discipline (mechanismProfiles):
 - Produce one profile per candidate you actually report. Skip it when the verdict is a
   no-candidates or coverage verdict — there is nothing to profile.
@@ -472,6 +531,7 @@ function renderMarkdown({
   verdictOverridden,
   proposedVerdict,
   claimLedger,
+  targetFindings,
 }: {
   run: any;
   data: z.infer<typeof ReportSchema>;
@@ -483,6 +543,7 @@ function renderMarkdown({
   verdictOverridden: boolean;
   proposedVerdict: string;
   claimLedger: Awaited<ReturnType<typeof buildClaimLedger>>;
+  targetFindings: TargetFinding[];
 }): string {
   const lines: string[] = [];
   lines.push(`# ${data.title}`);
@@ -508,6 +569,32 @@ function renderMarkdown({
     lines.push(`- Required evidence class(es): ${coverage.requiredClasses.map((c) => `\`${c}\``).join(", ")}`);
   }
   lines.push("");
+
+  // Per target, because the single Outcome above cannot carry three different
+  // answers — and when it carried one positive, two unexamined negatives used
+  // to travel with it as prose.
+  if (targetFindings.length > 0) {
+    lines.push("## Findings by target");
+    lines.push("");
+    lines.push("| Target | Outcome | Notes |");
+    lines.push("|---|---|---|");
+    for (const t of targetFindings) {
+      const clip = (s: string) => s.replace(/\|/g, "\\|").slice(0, 160);
+      const note = t.gatedFrom
+        ? `Reported as \`${t.gatedFrom}\`; downgraded because ${clip(t.gatedReason ?? "source coverage was incomplete")}`
+        : clip(t.rationale);
+      lines.push(`| ${clip(t.target)} | \`${t.outcome}\` | ${note} |`);
+    }
+    lines.push("");
+    if (targetFindings.some((t) => t.gatedFrom)) {
+      lines.push(
+        "> `INCONCLUSIVE_COVERAGE` is not a negative result. It means the sources that would have " +
+          "decided this target were never successfully searched, so nothing was established about it " +
+          "either way.",
+      );
+      lines.push("");
+    }
+  }
 
   // The source-vs-source ledger is a durable artifact, not just prompt input.
   // Contested claims lead, because a claim the sources disagree about is the
