@@ -31,7 +31,9 @@ import { prisma } from "../src/lib/db/prisma";
 import { buildRunOutputRecords } from "../src/lib/research-memory/pipeline-bridge";
 import { HindsightResearchMemoryProvider } from "../src/lib/research-memory/hindsight-provider";
 import { WriteGateError } from "../src/lib/research-memory/write-gate";
-import { deleteBank, createOrUpdateBank } from "../src/lib/memory-lab/bank-admin";
+import { deleteBank, createOrUpdateBank, checkBankCoverage } from "../src/lib/memory-lab/bank-admin";
+import { computeDedupKey } from "../src/lib/research-memory/dedup";
+import { withAdvisoryLock, LOCKS } from "../src/lib/db/advisory-lock";
 import { createMemoryLabExperimentalProvider } from "../src/lib/memory-lab/experimental-provider";
 
 const DEFAULT_BANK = "researchos";
@@ -111,6 +113,7 @@ async function main() {
     return;
   }
 
+  await withAdvisoryLock(LOCKS.memoryBankRebuild(bankId), async () => {
   console.log("\ndeleting bank...");
   await deleteBank(bankId);
   await createOrUpdateBank(bankId, BANK_NAMES[bankId] ?? bankId);
@@ -131,18 +134,62 @@ async function main() {
   const provider = bankId === DEFAULT_BANK
     ? new HindsightResearchMemoryProvider({ bankId })
     : createMemoryLabExperimentalProvider({ variant: "B0", bankId });
+  // Re-derived AFTER the delete, not before.
+  //
+  // The list printed above was snapshotted at the top of the script. Anything a
+  // research run finished and wrote between that snapshot and the delete was
+  // removed from the index and was not in the replay list, so it was lost from
+  // the bank permanently — while its canonical Postgres rows survived, which is
+  // why computeSyncStatus still reported SYNC_CLEAN and no health check ever
+  // noticed. Re-deriving now means the replay set is whatever Postgres holds at
+  // the moment the bank is empty, which is the only set that can be complete.
+  const { records: replay } = await collectRecords();
+  if (replay.length !== records.length) {
+    console.log(`note: ${replay.length - records.length} record(s) appeared since the dry-run snapshot; replaying all ${replay.length}.`);
+  }
+
   let retained = 0;
   let rejected = 0;
-  for (const rec of records) {
+  const failures: string[] = [];
+  for (const rec of replay) {
     try {
       await provider.retain(rec);
       retained++;
     } catch (err) {
-      if (err instanceof WriteGateError) rejected++;
-      else throw err;
+      if (err instanceof WriteGateError) {
+        rejected++;
+      } else {
+        // Previously `throw err` — a single TimeoutError aborted main(), and
+        // the process exited leaving the bank deleted and half-repopulated
+        // with nothing recording that. Collect and keep going: finishing the
+        // other 240 records and then reporting honestly is strictly better
+        // than stopping at record 12 and reporting nothing.
+        failures.push(err instanceof Error ? err.message : String(err));
+      }
     }
   }
-  console.log(`written: ${retained}, rejected by write gate: ${rejected}, of ${records.length}`);
+  console.log(`written: ${retained}, rejected by write gate: ${rejected}, failed: ${failures.length}, of ${replay.length}`);
+
+  // Verify, rather than trusting the counter above. The script has previously
+  // reported "written: 245" while writing to the wrong table entirely.
+  const expected = replay.map((r) => computeDedupKey(r));
+  const coverage = await checkBankCoverage(bankId, expected);
+  console.log(`verified present in bank: ${coverage.present.length}/${expected.length}`);
+
+  if (failures.length > 0 || coverage.missing.length > 0) {
+    console.error(
+      `\nREBUILD INCOMPLETE — bank "${bankId}" is missing ${coverage.missing.length} record(s)` +
+        `${failures.length > 0 ? ` and ${failures.length} write(s) failed` : ""}.`,
+    );
+    for (const f of failures.slice(0, 5)) console.error(`  write error: ${f}`);
+    for (const m of coverage.missing.slice(0, 5)) console.error(`  missing: ${m}`);
+    console.error("Re-run this script to replay; it is idempotent.");
+    await prisma.$disconnect();
+    process.exit(1);
+  }
+
+  console.log("rebuild verified complete.");
+  });
 
   await prisma.$disconnect();
 }
