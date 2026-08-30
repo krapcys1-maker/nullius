@@ -433,3 +433,87 @@ describe("a mechanism named only in prose is not code evidence", () => {
     expect(describeInspection(r)).toMatch(/comment or docstring/);
   });
 });
+
+describe("a docstring body is prose, not an implementation site", () => {
+  /**
+   * looksLikeComment() is line-local, and only the FIRST line of a Python
+   * docstring starts with `"""`. The line below carrying the mechanism has no
+   * comment marker at all, so it was classified as real code: the phrase match
+   * counted as an implementation site, `verified` became true, and the verdict
+   * cited a docstring line as proof the mechanism is implemented.
+   *
+   * The existing prose test above escapes this only because its line begins
+   * with "- ", which the line-local test happens to recognise. Remove that
+   * bullet and the old code graded the same docstring as CODE_VERIFIED.
+   */
+  const DOCSTRING_BODY = `class Retriever:
+    """HippoRAG retriever.
+
+    We use personalized pagerank over the passage graph to re-rank candidates.
+    """
+
+    def retrieve(self, query):
+        return self.index.search(query)
+`;
+
+  const BLOCK_COMMENT_BODY = `/*
+ * Retrieval pipeline.
+ * The scoring stage applies personalized pagerank to the candidate graph.
+ */
+export function retrieve(q) {
+  return index.search(q);
+}
+`;
+
+  it("refuses CODE_VERIFIED for a phrase inside a docstring body with no marker on its line", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/retriever.py", size: 400 }] },
+        files: { "src/retriever.py": DOCSTRING_BODY },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+    expect(r.matches[0].inComment).toBe(true);
+    expect(r.verdictReason).toMatch(/comment or docstring/);
+  });
+
+  it("does the same for a block comment whose continuation lines are not star-prefixed", async () => {
+    const NO_STARS = BLOCK_COMMENT_BODY.replace(/^ \* /gm, "  ");
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/retrieve.js", size: 400 }] },
+        files: { "src/retrieve.js": NO_STARS },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+    expect(r.matches[0].inComment).toBe(true);
+  });
+
+  it("still grants CODE_VERIFIED when the phrase is in real code below the docstring", async () => {
+    // The guard must not swing the other way: a genuine implementation site
+    // after a docstring is still an implementation site.
+    const WITH_CODE = DOCSTRING_BODY.replace(
+      "        return self.index.search(query)",
+      "        return personalized_pagerank(self.graph, query)",
+    );
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/retriever.py", size: 400 }] },
+        files: { "src/retriever.py": WITH_CODE },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_VERIFIED");
+  });
+});

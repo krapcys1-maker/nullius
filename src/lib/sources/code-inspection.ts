@@ -66,6 +66,15 @@ export interface CodeMatch {
   /** The matched line alone — lets a reader see whether it is code or prose. */
   snippetLine: string;
   /**
+   * Whether this match sits in a comment or docstring, decided with knowledge
+   * of enclosing block state rather than from the line alone.
+   *
+   * Downstream used to re-derive this by calling looksLikeComment on
+   * snippetLine, which cannot see that the line is the third line of a
+   * docstring — so a prose mention was graded as an implementation site.
+   */
+  inComment: boolean;
+  /**
    * Set only when this match is prose (comment or docstring) and the same file
    * also contains a real code line using a distinctive word of the matched
    * term. That code line is the implementation site the prose is talking
@@ -91,13 +100,16 @@ function distinctiveWords(term: string): string[] {
  * claim; the same file calling `personalized_pagerank(...)` is the thing the
  * claim is about.
  */
-function findCorroboratingCode(lines: string[], term: string, skipIndex: number): { line: number; text: string } | null {
+function findCorroboratingCode(lines: string[], term: string, skipIndex: number, inBlock: boolean[]): { line: number; text: string } | null {
   const words = distinctiveWords(term);
   if (words.length === 0) return null;
   for (let i = 0; i < lines.length; i++) {
     if (i === skipIndex) continue;
     const line = lines[i];
-    if (looksLikeComment(line)) continue;
+    // `inBlock[i]` matters as much as the line-local test: corroborating a
+    // docstring claim with another line of the same docstring is the prose
+    // vouching for itself.
+    if (looksLikeComment(line) || inBlock[i]) continue;
     const lower = line.toLowerCase();
     if (words.some((w) => lower.includes(w))) return { line: i + 1, text: line.slice(0, 200) };
   }
@@ -110,7 +122,7 @@ function findCorroboratingCode(lines: string[], term: string, skipIndex: number)
  */
 function matchStrength(m: CodeMatch): number {
   let s = 0;
-  if (!looksLikeComment(m.snippetLine)) s += 4; // real code beats prose
+  if (!m.inComment) s += 4; // real code beats prose
   if (m.symbol) s += 2; // inside a named definition beats a bare line
   return s;
 }
@@ -226,6 +238,60 @@ function looksLikeComment(line: string): boolean {
   );
 }
 
+/**
+ * Marks every line that sits inside a block comment or docstring.
+ *
+ * looksLikeComment() is line-local, and only the FIRST line of a Python
+ * docstring starts with `"""`. So this:
+ *
+ *     """HippoRAG retriever.
+ *
+ *     We use personalized PageRank over the passage graph to re-rank.
+ *     """
+ *
+ * has its third line classified as real code — the phrase match is counted as
+ * an implementation site, `verified` becomes true, and the verdict cites a
+ * docstring line as proof the mechanism is implemented. That is precisely the
+ * overclaim this module's comments say was already fixed; the earlier fix only
+ * caught the bullet form and the opening delimiter. The body of a `/* … *​/`
+ * block whose continuation lines are not `*`-prefixed had the same hole.
+ *
+ * Returns a parallel array so callers can ask about a line by index without
+ * re-scanning. Deliberately simple: it tracks the delimiter that opened the
+ * block and ignores anything inside string literals, which is wrong in
+ * principle and harmless here — the cost of a false "this is a comment" is
+ * refusing to grant CODE_VERIFIED, and refusing is the safe direction.
+ */
+function markBlockComments(lines: string[]): boolean[] {
+  const inBlock = new Array<boolean>(lines.length).fill(false);
+  let open: '"""' | "'''" | "/*" | "<!--" | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+
+    if (open) {
+      inBlock[i] = true;
+      const closer = open === "/*" ? "*/" : open === "<!--" ? "-->" : open;
+      if (t.includes(closer)) open = null;
+      continue;
+    }
+
+    for (const d of ['"""', "'''", "/*", "<!--"] as const) {
+      const at = t.indexOf(d);
+      if (at === -1) continue;
+      const closer = d === "/*" ? "*/" : d === "<!--" ? "-->" : d;
+      // A block that opens and closes on the same line is already handled by
+      // looksLikeComment; only an unterminated opener starts a block.
+      if (!t.slice(at + d.length).includes(closer)) {
+        open = d;
+        inBlock[i] = true;
+      }
+      break;
+    }
+  }
+  return inBlock;
+}
+
 function scoreFilePath(path: string, terms: string[]): number {
   const lower = path.toLowerCase();
   let score = 0;
@@ -315,12 +381,16 @@ export async function inspectRepository(
     const text = Buffer.from(file.data.content, "base64").toString("utf-8");
     examined.push(f.path);
     const lines = text.split(/\r?\n/);
+    // Computed once per file: which lines sit inside a docstring or block
+    // comment. looksLikeComment() alone sees only the opening delimiter.
+    const inBlock = markBlockComments(lines);
 
     for (let i = 0; i < lines.length; i++) {
       const lower = lines[i].toLowerCase();
       for (const term of [...phrases, ...singles]) {
         const hit = termVariants(term).find((v) => containsTerm(lower, v));
         if (!hit) continue;
+        const isProse = looksLikeComment(lines[i]) || inBlock[i];
         matches.push({
           file: f.path,
           line: i + 1,
@@ -331,8 +401,9 @@ export async function inspectRepository(
             .slice(Math.max(0, i - SNIPPET_CONTEXT_LINES), i + SNIPPET_CONTEXT_LINES + 1)
             .join("\n")
             .slice(0, 800),
+          inComment: isProse,
           // Only prose needs corroborating; a match already in code is its own.
-          corroboratingCode: looksLikeComment(lines[i]) ? findCorroboratingCode(lines, term, i) : undefined,
+          corroboratingCode: isProse ? findCorroboratingCode(lines, term, i, inBlock) : undefined,
         });
         break;
       }
@@ -387,17 +458,17 @@ export async function inspectRepository(
   // implement PPR, and that is not the point. The point is that this inspection
   // never read the line where it does, so the verdict was not earned. No test
   // caught it because every test fed the gate synthetic code lines.
-  const codePhrases = phraseMatches.filter((m) => !looksLikeComment(m.snippetLine));
+  const codePhrases = phraseMatches.filter((m) => !m.inComment);
   // Prose that points at real code in the same file. A comment reading
   // "# personalized pagerank over the candidate graph" directly above
   // `nx.pagerank(graph, personalization=seeds)` is an annotation of an
   // implementation, not a marketing line — and refusing it would trade this
   // overclaim for a false negative, which is the same error facing the other way.
-  const corroboratedPhrases = phraseMatches.filter((m) => looksLikeComment(m.snippetLine) && m.corroboratingCode);
+  const corroboratedPhrases = phraseMatches.filter((m) => m.inComment && m.corroboratingCode);
   const uncorroboratedPhrase = codePhrases.length === 0 && corroboratedPhrases.length === 0 ? phraseMatches[0] : undefined;
   const codeSingles = new Set(
     matches
-      .filter((m) => !isMechanisticPhrase(m.matchedTerm) && !looksLikeComment(m.snippetLine))
+      .filter((m) => !isMechanisticPhrase(m.matchedTerm) && !m.inComment)
       .map((m) => m.matchedTerm.toLowerCase()),
   );
   const proseOnlyPhrase = uncorroboratedPhrase;
@@ -424,7 +495,7 @@ export async function inspectRepository(
         // so half of each verdict could not be checked against anything.
         (() => {
           const best = matches
-            .filter((m) => !isMechanisticPhrase(m.matchedTerm) && !looksLikeComment(m.snippetLine))
+            .filter((m) => !isMechanisticPhrase(m.matchedTerm) && !m.inComment)
             .sort((a, b) => matchStrength(b) - matchStrength(a))[0];
           if (!best) return "";
           return ` — e.g. "${best.matchedTerm}" at ${best.file}:${best.line}` + (best.symbol ? ` in \`${best.symbol}\`` : "");
