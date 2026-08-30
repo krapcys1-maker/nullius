@@ -1,0 +1,329 @@
+/**
+ * Audits one completed run against its own database rows.
+ *
+ * Usage: tsx scripts/audit-run.ts <runId> [--all]
+ *
+ * WHY THIS EXISTS. A five-agent audit of all 19,319 lines found ~60 defects.
+ * It could not have found the one that mattered most in run cmtfoj5cy: the
+ * claim ledger promoted eighteen architectural descriptions to
+ * EXTERNAL_MEASURED, because a repository containing benchmark files was
+ * treated as a measurement of every claim citing it. In the source that logic
+ * reads correctly. It is only wrong against the data it produced.
+ *
+ * That defect was found by reading the run's output by hand and noticing the
+ * report disagreed with itself — the model's per-target rationales said "no
+ * EXTERNAL_MEASURED result was extracted" while the ledger beside them showed
+ * eighteen. Hand-reading only happens when something prompts it, which means
+ * the check that catches the most expensive class of defect ran by luck.
+ *
+ * Every check below is a consistency question the database can answer for
+ * free: does what the run CLAIMED match what it DID? Runs cost money;
+ * this costs nothing and should run after every one of them.
+ *
+ * Exit code 1 if any check fails, so it can gate acceptance of a run.
+ */
+import "dotenv/config";
+import { prisma } from "../src/lib/db/prisma";
+import { isProcessWork } from "../src/lib/agents/core/mechanism-terms";
+import { repoFullNameOf } from "../src/lib/sources/code-inspection";
+
+interface Finding {
+  check: string;
+  severity: "CRITICAL" | "HIGH" | "INFO";
+  detail: string;
+  examples: string[];
+}
+
+const findings: Finding[] = [];
+const notes: string[] = [];
+
+function fail(check: string, severity: Finding["severity"], detail: string, examples: string[] = []) {
+  findings.push({ check, severity, detail, examples });
+}
+
+/**
+ * A claim graded above REPO_CLAIM must trace to a repository this run actually
+ * opened deeply enough to justify it. This is the check that would have caught
+ * the EXTERNAL_MEASURED inflation the day it happened.
+ */
+async function checkEvidenceClassIsEarned(runId: string) {
+  const report = await prisma.finalReport.findFirst({
+    where: { runId },
+    orderBy: { createdAt: "desc" },
+    select: { json: true },
+  });
+  if (!report) return notes.push("no final report — evidence-class check skipped");
+
+  const ledger = (report.json as { claimLedger?: { entries?: { claim: string; bestEvidenceClass: string | null }[] } })
+    ?.claimLedger?.entries ?? [];
+  if (ledger.length === 0) return notes.push("claim ledger empty — evidence-class check skipped");
+
+  const tasks = await prisma.agentTask.findMany({
+    where: { runId, agentName: "VerificationAgent" },
+    select: { output: true },
+  });
+  const depths = new Set<string>();
+  for (const t of tasks) {
+    const ins = (t.output as { codeInspections?: { depth?: string }[] } | null)?.codeInspections;
+    if (Array.isArray(ins)) for (const i of ins) if (i?.depth) depths.add(i.depth);
+  }
+
+  // Nothing in the pipeline extracts a measured result and ties it to a claim,
+  // so EXTERNAL_MEASURED cannot currently be earned at all.
+  const measured = ledger.filter((e) => e.bestEvidenceClass === "EXTERNAL_MEASURED");
+  if (measured.length > 0) {
+    fail(
+      "evidence-class-earned",
+      "CRITICAL",
+      `${measured.length} claim(s) graded EXTERNAL_MEASURED. Nothing in this pipeline extracts a measured ` +
+        `result and ties it to a claim; a repository containing benchmark files is not a measurement of ` +
+        `every claim citing it.`,
+      measured.slice(0, 5).map((e) => e.claim.slice(0, 110)),
+    );
+  }
+
+  const codeVerified = ledger.filter((e) => e.bestEvidenceClass === "CODE_VERIFIED");
+  if (codeVerified.length > 0 && !depths.has("CODE_INSPECTED") && !depths.has("BENCHMARK_FOUND")) {
+    fail(
+      "evidence-class-earned",
+      "CRITICAL",
+      `${codeVerified.length} claim(s) graded CODE_VERIFIED, but no inspection in this run reached ` +
+        `CODE_INSPECTED or deeper. The class asserts code was read; nothing read any.`,
+      codeVerified.slice(0, 5).map((e) => e.claim.slice(0, 110)),
+    );
+  }
+}
+
+/**
+ * The report's prose and the ledger built beside it must agree. Their
+ * disagreement is what exposed the inflation above, and it is checkable.
+ */
+async function checkReportAgreesWithLedger(runId: string) {
+  const report = await prisma.finalReport.findFirst({
+    where: { runId },
+    orderBy: { createdAt: "desc" },
+    select: { json: true, markdown: true },
+  });
+  if (!report) return;
+
+  const j = report.json as {
+    claimLedger?: { entries?: { bestEvidenceClass: string | null }[] };
+    targetFindings?: { target: string; rationale: string }[];
+  };
+  const classes = new Set((j?.claimLedger?.entries ?? []).map((e) => e.bestEvidenceClass).filter(Boolean) as string[]);
+
+  for (const t of j?.targetFindings ?? []) {
+    for (const cls of ["CODE_VERIFIED", "EXTERNAL_MEASURED"]) {
+      const deniesIt = new RegExp(`no\\s[^.]{0,60}${cls}`, "i").test(t.rationale);
+      if (deniesIt && classes.has(cls)) {
+        fail(
+          "report-self-consistency",
+          "CRITICAL",
+          `Target "${t.target}" states no ${cls} was obtained, but the claim ledger in the same report ` +
+            `contains ${cls} entries. One of the two is wrong and a reader cannot tell which.`,
+          [t.rationale.slice(0, 160)],
+        );
+      }
+    }
+  }
+}
+
+/** A provider reported as searched must have actually issued queries that were answered. */
+async function checkCoverageMatchesToolCalls(runId: string) {
+  const tasks = await prisma.agentTask.findMany({
+    where: { runId, agentName: "LiteratureRetrievalAgent" },
+    select: { output: true },
+  });
+
+  const completed = new Set<string>();
+  for (const t of tasks) {
+    const cov = (t.output as { providerCoverage?: { provider: string; completed?: boolean }[] } | null)?.providerCoverage;
+    if (Array.isArray(cov)) for (const c of cov) if (c.completed) completed.add(c.provider);
+  }
+
+  for (const provider of completed) {
+    const answered = await prisma.toolCall.count({
+      where: { runId, toolName: `${provider}.search`, error: null },
+    });
+    if (answered === 0) {
+      const total = await prisma.toolCall.count({ where: { runId, toolName: `${provider}.search` } });
+      fail(
+        "coverage-vs-reality",
+        "CRITICAL",
+        `Provider "${provider}" is recorded as completed, but not one of its ${total} call(s) returned ` +
+          `without an error. A no-candidates conclusion resting on this coverage is unsupportable.`,
+      );
+    }
+  }
+}
+
+/** A failed provider call recorded as a clean one is invisible to every audit query. */
+async function checkNoSilentToolFailures(runId: string) {
+  const calls = await prisma.toolCall.findMany({
+    where: { runId, error: null },
+    select: { toolName: true, output: true },
+  });
+  const silent = calls.filter((c) => {
+    const f = (c.output as { failures?: unknown } | null)?.failures;
+    return Array.isArray(f) && f.length > 0;
+  });
+  if (silent.length > 0) {
+    fail(
+      "silent-tool-failure",
+      "CRITICAL",
+      `${silent.length} tool call(s) carry a failure in their output but have error = NULL. ` +
+        `"How many calls failed" answers zero for these.`,
+      [...new Set(silent.map((c) => c.toolName))].slice(0, 5),
+    );
+  }
+}
+
+/** Repositories retrieved and never opened are why a claim stays at REPO_CLAIM. */
+async function checkRetrievedReposWereOpened(runId: string) {
+  const sources = await prisma.sourceDocument.findMany({
+    where: { runId, sourceType: "github" },
+    select: { title: true, url: true },
+  });
+  if (sources.length === 0) return;
+
+  const tasks = await prisma.agentTask.findMany({
+    where: { runId, agentName: "VerificationAgent" },
+    select: { output: true },
+  });
+  const opened = new Set<string>();
+  for (const t of tasks) {
+    const ins = (t.output as { codeInspections?: { repo?: string }[] } | null)?.codeInspections;
+    if (Array.isArray(ins)) for (const i of ins) if (i?.repo) opened.add(i.repo);
+  }
+
+  const unopened = sources
+    .map((s) => repoFullNameOf(s.url, s.title))
+    .filter((r): r is string => Boolean(r) && !opened.has(r as string));
+
+  if (unopened.length > 0) {
+    const pct = Math.round((unopened.length / sources.length) * 100);
+    fail(
+      "unopened-repositories",
+      unopened.length === sources.length ? "CRITICAL" : "INFO",
+      `${unopened.length} of ${sources.length} retrieved repositories (${pct}%) were never opened. ` +
+        `An unopened repository can support REPO_CLAIM and nothing more, so any statement about what its ` +
+        `code does or does not do is unfounded.`,
+      unopened.slice(0, 6),
+    );
+  }
+}
+
+/** Process prose reaching a provider wastes the search budget and pollutes the corpus. */
+async function checkNoProcessWorkDispatched(runId: string) {
+  const calls = await prisma.toolCall.findMany({
+    where: { runId },
+    select: { input: true },
+  });
+  const queries = [
+    ...new Set(
+      calls
+        .map((c) => (c.input as { query?: unknown } | null)?.query)
+        .filter((q): q is string => typeof q === "string"),
+    ),
+  ];
+  const leaked = queries.filter((q) => isProcessWork(q));
+  if (leaked.length > 0) {
+    fail(
+      "process-work-dispatched",
+      "HIGH",
+      `${leaked.length} of ${queries.length} distinct queries are pipeline todo items, not search topics. ` +
+        `(A zero here is weak evidence: the same filter runs before dispatch, so it can only catch a bypass.)`,
+      leaked.slice(0, 5),
+    );
+  }
+}
+
+/** Spend that was never recorded is spend both budget guards are blind to. */
+async function checkCostIsFullyAccounted(runId: string) {
+  const unknown = await prisma.modelCall.count({ where: { runId, estimatedCostUsd: null } });
+  const total = await prisma.modelCall.count({ where: { runId } });
+  if (unknown > 0) {
+    fail(
+      "cost-accounting",
+      unknown > total * 0.1 ? "HIGH" : "INFO",
+      `${unknown} of ${total} model call(s) recorded no cost. Each still consumed input tokens on the ` +
+        `provider's side; both the in-run gate and the external guard read the same sum.`,
+    );
+  }
+}
+
+async function auditRun(runId: string) {
+  const run = await prisma.researchRun.findUnique({
+    where: { id: runId },
+    select: { status: true, error: true, createdAt: true },
+  });
+  if (!run) {
+    console.error(`run ${runId} not found`);
+    process.exit(2);
+  }
+
+  findings.length = 0;
+  notes.length = 0;
+
+  await checkEvidenceClassIsEarned(runId);
+  await checkReportAgreesWithLedger(runId);
+  await checkCoverageMatchesToolCalls(runId);
+  await checkNoSilentToolFailures(runId);
+  await checkRetrievedReposWereOpened(runId);
+  await checkNoProcessWorkDispatched(runId);
+  await checkCostIsFullyAccounted(runId);
+
+  const cost = await prisma.modelCall.aggregate({ where: { runId }, _sum: { estimatedCostUsd: true } });
+  console.log(`\n${"=".repeat(72)}`);
+  console.log(`run ${runId}  ${run.status}  ${run.error ?? "-"}  $${(cost._sum.estimatedCostUsd ?? 0).toFixed(3)}`);
+  console.log("=".repeat(72));
+
+  const critical = findings.filter((f) => f.severity === "CRITICAL");
+  const high = findings.filter((f) => f.severity === "HIGH");
+
+  for (const f of findings) {
+    console.log(`\n[${f.severity}] ${f.check}`);
+    console.log(`  ${f.detail}`);
+    for (const e of f.examples) console.log(`    - ${e}`);
+  }
+  for (const n of notes) console.log(`\n[note] ${n}`);
+
+  if (findings.length === 0) {
+    console.log("\nAll checks passed. This run's conclusions are consistent with its own record.");
+  } else {
+    console.log(`\n${critical.length} critical, ${high.length} high, ${findings.length} total.`);
+  }
+  return critical.length + high.length;
+}
+
+async function main() {
+  const arg = process.argv[2];
+  if (!arg) {
+    console.error("usage: tsx scripts/audit-run.ts <runId> | --all");
+    process.exit(1);
+  }
+
+  let ids: string[];
+  if (arg === "--all") {
+    const runs = await prisma.researchRun.findMany({
+      where: { finalReports: { some: {} } },
+      orderBy: { createdAt: "desc" },
+      take: 10,
+      select: { id: true },
+    });
+    ids = runs.map((r) => r.id);
+  } else {
+    ids = [arg];
+  }
+
+  let bad = 0;
+  for (const id of ids) bad += await auditRun(id);
+  process.exit(bad > 0 ? 1 : 0);
+}
+
+main()
+  .catch((e) => {
+    console.error(e);
+    process.exit(2);
+  })
+  .finally(() => prisma.$disconnect());
