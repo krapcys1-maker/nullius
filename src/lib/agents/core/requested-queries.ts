@@ -44,10 +44,22 @@ export function toSearchQuery(topic: string): string {
   return terms.length >= 2 ? terms.join(" ") : trimmed;
 }
 
-/** Every search query this run has actually issued, normalized. */
+/**
+ * Every search query this run has actually been *answered* on, normalized.
+ *
+ * `error: null` is load-bearing. logToolCall deliberately writes a row for
+ * failed calls too, with `error` populated — that was the fix for the silent
+ * 401 postmortem. Counting those rows here turned that fix into a new defect:
+ * a query that returned "HTTP 401: Bad credentials" was recorded as already
+ * executed, so it was filtered out of every later pass. Fix the token, resume
+ * the run, and the 39 queries that never got an answer are never re-issued —
+ * and a follow-up request an agent made is retired without ever being served.
+ *
+ * Issued is not answered. Only rows with no error count.
+ */
 export async function getExecutedQueries(runId: string): Promise<Set<string>> {
   const executed = await prisma.toolCall.findMany({
-    where: { runId, toolName: { endsWith: ".search" } },
+    where: { runId, toolName: { endsWith: ".search" }, error: null },
     select: { input: true },
   });
   return new Set(

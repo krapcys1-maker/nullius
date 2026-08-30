@@ -31,6 +31,20 @@ export const DEFAULTS = {
   maxHypotheses: 40,
   minFinalHypotheses: 3,
   minEvidencePerTopHypothesis: 3,
+  /**
+   * The only limit denominated in money used to be the only one with no
+   * default: `maxModelCostUsd: input.maxModelCostUsd ?? null`. `null` means
+   * "unlimited" at every one of the four places that read it — the spend gate
+   * and the pre-dispatch reservation in harness.ts, canAffordTask, and the
+   * partial-report ceiling — so a run created from the UI without that field
+   * filled in executed with every financial guard disabled, bounded only by
+   * iterations and runtime, both of which reset on resume.
+   *
+   * A conservative default is the right failure mode: a run that stops early
+   * costs a re-launch, a run that never stops costs whatever it costs. An
+   * explicitly uncapped run is still expressible by passing null on purpose.
+   */
+  maxModelCostUsd: 2.0,
 };
 
 export async function createRun(input: CreateRunInput) {
@@ -54,7 +68,9 @@ export async function createRun(input: CreateRunInput) {
       maxRuntimeMinutes: input.maxRuntimeMinutes ?? DEFAULTS.maxRuntimeMinutes,
       maxSources: input.maxSources ?? DEFAULTS.maxSources,
       maxHypotheses: input.maxHypotheses ?? DEFAULTS.maxHypotheses,
-      maxModelCostUsd: input.maxModelCostUsd ?? null,
+      // `undefined` takes the default; an explicit `null` still means uncapped,
+      // so a caller that means it can say so.
+      maxModelCostUsd: input.maxModelCostUsd === undefined ? DEFAULTS.maxModelCostUsd : input.maxModelCostUsd,
     },
   });
 
@@ -105,13 +121,38 @@ function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
 }
 
-/** Sum of estimated model-call cost recorded so far for a run. Calls with an unknown cost (e.g. errored before usage was reported) don't contribute. */
+/**
+ * Cost floor for a model call whose usage was never reported.
+ *
+ * An aborted or errored call still consumed input tokens on the provider's
+ * side; the only thing missing is our record of how many. Charging it zero is
+ * the one answer guaranteed to be wrong. This is deliberately a flat, modest
+ * floor rather than an estimate: it is a statement that *something* was spent,
+ * sized so that a handful of failures nudges the budget while a storm of them
+ * stops the run.
+ */
+const UNKNOWN_CALL_COST_FLOOR_USD = 0.002;
+
+/**
+ * Sum of model-call cost recorded so far for a run.
+ *
+ * Calls whose usage was never reported — aborted mid-flight by a user
+ * interrupt or a skip, or errored after the provider had already read the
+ * prompt — are written with `estimatedCostUsd = NULL`. Summing only the
+ * non-null rows counted every one of them as free, and the previous docstring
+ * stated that as if it were the specification.
+ *
+ * It is not a gate that merely under-fires. scripts/cost-guard.ts, the
+ * "independent" external ceiling, calls this same function — so a run whose
+ * calls are being aborted was invisible to both guards at once, and aborting
+ * calls is exactly what the Stop button does.
+ */
 export async function getModelCostUsd(runId: string): Promise<number> {
-  const agg = await prisma.modelCall.aggregate({
-    where: { runId },
-    _sum: { estimatedCostUsd: true },
-  });
-  return agg._sum.estimatedCostUsd ?? 0;
+  const [agg, unknown] = await Promise.all([
+    prisma.modelCall.aggregate({ where: { runId }, _sum: { estimatedCostUsd: true } }),
+    prisma.modelCall.count({ where: { runId, estimatedCostUsd: null } }),
+  ]);
+  return (agg._sum.estimatedCostUsd ?? 0) + unknown * UNKNOWN_CALL_COST_FLOOR_USD;
 }
 
 export async function getRunForUser(runId: string, userId: string) {

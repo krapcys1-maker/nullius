@@ -444,10 +444,23 @@ describe("HindsightResearchMemoryProvider", () => {
 });
 
 describe("[10] safeRecall / safeRetain — graceful fallback on provider failure", () => {
-  it("safeRecall returns an empty result instead of throwing when the provider is down", async () => {
+  it("safeRecall does not throw when the provider is down, and marks the result degraded rather than empty", async () => {
+    // This test previously asserted `{ items: [], latencyMs: 0, empty: true }`
+    // — the same value a healthy bank returns when it genuinely holds nothing
+    // on the topic. RecallResult.empty is documented as "a healthy provider
+    // responded but found nothing — distinct from a failed/degraded recall",
+    // and the catch violated that contract directly. A restarting Hindsight
+    // container therefore looked exactly like "no prior research exists", and
+    // the run wrote its report as though hundreds of records did not.
     const failing = { recall: vi.fn().mockRejectedValue(new Error("down")) } as any;
+
     const result = await safeRecall(failing, "query");
-    expect(result).toEqual({ items: [], latencyMs: 0, empty: true });
+
+    expect(result.items).toEqual([]);
+    expect(result.degraded).toBe(true);
+    expect(result.error).toContain("down");
+    // The load-bearing assertion: a failure must NOT masquerade as emptiness.
+    expect(result.empty).toBe(false);
   });
 
   it("safeRetain returns null instead of throwing on a transient failure", async () => {

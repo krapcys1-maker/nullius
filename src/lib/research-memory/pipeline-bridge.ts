@@ -60,6 +60,7 @@ import { prisma } from "@/lib/db/prisma";
 import { getResearchMemoryProvider, safeRecall, safeRetain } from "./index";
 import { env } from "@/lib/utils/env";
 import { logger } from "@/lib/utils/logger";
+import { emitEvent } from "@/lib/agents/core/events";
 import { shadowCompareRecall } from "@/lib/memory-lab/shadow";
 import { mirrorCanonicalRecordToB } from "@/lib/memory-lab/sync";
 import { indexCanonicalRecordInB } from "@/lib/memory-lab/hindsight-sync";
@@ -125,6 +126,24 @@ export async function ensureRunMemoryContext(runId: string, researchGoal: string
   // independent of it. Records even when `result` is empty, same reasoning
   // as the shadow call.
   void recordRecallTrace({ runId, query: researchGoal, aResult: result }).catch(() => {});
+
+  // A degraded recall is not an empty one, and must leave a durable mark. The
+  // run is about to proceed without prior memory; if that is invisible, the
+  // report reads as though nothing prior existed rather than as though we
+  // could not ask.
+  if (result.degraded) {
+    await emitEvent({
+      runId,
+      agentName: "ResearchMemory",
+      eventType: "error",
+      title: "Prior memory unavailable — run proceeding without it",
+      message:
+        `Recall failed: ${result.error ?? "unknown error"}. This run's report must not be read as evidence ` +
+        `about what prior research did or did not establish.`,
+      payload: { degraded: true, error: result.error },
+    }).catch(() => {});
+    return;
+  }
 
   if (result.empty || result.items.length === 0) return;
 

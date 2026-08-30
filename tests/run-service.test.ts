@@ -128,16 +128,42 @@ describe("runs service", () => {
     expect(await getModelCostUsd(runId)).toBe(0);
   });
 
-  it("getModelCostUsd sums estimatedCostUsd across calls, treating null as 0", async () => {
+  it("getModelCostUsd charges a floor for calls whose cost is unknown, rather than counting them free", async () => {
+    // This test was previously named "treating null as 0" and asserted exactly
+    // that. An aborted or errored call still consumed input tokens on the
+    // provider's side — only our record of how many is missing — so zero is
+    // the one answer guaranteed to be wrong.
+    //
+    // It is not a gate that merely under-fires: scripts/cost-guard.ts, the
+    // supposedly independent external ceiling, calls this same function. A run
+    // whose calls are being aborted was invisible to both guards at once, and
+    // aborting calls is precisely what the Stop button does.
     const runId = await insertRunForTest();
     await prisma.modelCall.createMany({
       data: [
         { runId, agentName: "GenerationAgent", provider: "deepseek", model: "deepseek-v4-pro", status: "ok", estimatedCostUsd: 0.012 },
         { runId, agentName: "ReflectionAgent", provider: "deepseek", model: "deepseek-v4-pro", status: "ok", estimatedCostUsd: 0.008 },
-        // Errored calls with no usage reported still get logged, with a null cost.
         { runId, agentName: "RankingAgent", provider: "deepseek", model: "deepseek-v4-pro", status: "error", estimatedCostUsd: null },
       ],
     });
+
+    const total = await getModelCostUsd(runId);
+
+    // Strictly more than the known sum: the unknown call must move the number.
+    expect(total).toBeGreaterThan(0.02);
+    // And not wildly more — the floor is a nudge, not a punishment.
+    expect(total).toBeLessThan(0.05);
+  });
+
+  it("getModelCostUsd is unaffected when every call reported its usage", async () => {
+    const runId = await insertRunForTest();
+    await prisma.modelCall.createMany({
+      data: [
+        { runId, agentName: "GenerationAgent", provider: "deepseek", model: "deepseek-v4-pro", status: "ok", estimatedCostUsd: 0.012 },
+        { runId, agentName: "ReflectionAgent", provider: "deepseek", model: "deepseek-v4-pro", status: "ok", estimatedCostUsd: 0.008 },
+      ],
+    });
+
     expect(await getModelCostUsd(runId)).toBeCloseTo(0.02, 6);
   });
 });

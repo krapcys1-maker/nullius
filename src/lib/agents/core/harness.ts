@@ -159,18 +159,49 @@ export async function runSession({ runId }: RunSessionOpts): Promise<void> {
       // iteration will pick them up via DB reads.
     });
 
-    const start = Date.now();
-    const maxRuntimeMs = Math.max(60_000, run.maxRuntimeMinutes * 60_000);
+    // Runtime is measured from when the RUN started, not from when this
+    // attempt did. `start = Date.now()` granted a full fresh maxRuntimeMinutes
+    // on every resume — stale-session recovery, pause/resume, worker crash,
+    // follow-up message — so a run resumed five times got five times its
+    // stated budget, and completedAt - startedAt never matched the limit it
+    // was supposedly bounded by.
+    const startMs = (run.startedAt ?? new Date()).getTime();
+
+    /**
+     * Set when the run lock is found to be no longer ours.
+     *
+     * `lock.renew()` returns a boolean — false when the Redis key no longer
+     * holds this worker's value — and that result was discarded, so nothing
+     * ever re-checked ownership after the initial acquisition. The renewal
+     * also sat in the same try as the heartbeat DB write, so a transient
+     * Postgres failure skipped it: the key expired after its 60s TTL, the
+     * session went stale at 120s, another worker acquired the free key, and
+     * two workers ran the same run — two sets of paid model calls and two sets
+     * of hypotheses, with the log claiming only a "heartbeat failed" warning.
+     */
+    let lockLost = false;
     const heartbeat = setInterval(async () => {
+      // Renew FIRST and on its own, so a database problem cannot cost us the
+      // lock. These are independent failures and must not share a try block.
+      try {
+        if (!(await lock.renew(lockTtlMs))) {
+          lockLost = true;
+          logger.error({ runId }, "run lock lost — aborting to avoid a second worker on the same run");
+          currentController?.abort();
+        }
+      } catch (err) {
+        lockLost = true;
+        logger.error({ err: String(err), runId }, "run lock renewal failed — aborting");
+        currentController?.abort();
+      }
       try {
         if (!session) return;
         await prisma.agentSession.update({
           where: { id: session.id },
           data: { lastHeartbeatAt: new Date() },
         });
-        await lock.renew(lockTtlMs);
       } catch (err) {
-        logger.warn({ err: String(err) }, "heartbeat failed");
+        logger.warn({ err: String(err) }, "heartbeat write failed");
       }
     }, cfg.RESEARCH_HEARTBEAT_INTERVAL_MS);
 
@@ -215,12 +246,25 @@ export async function runSession({ runId }: RunSessionOpts): Promise<void> {
           });
         }
 
+        // A lost lock means another worker may already be executing this run.
+        // Stop before spending anything further; whoever holds the lock now is
+        // the one entitled to continue.
+        if (lockLost) {
+          logger.error({ runId }, "run lock lost — this worker is standing down");
+          return;
+        }
+
         // Budget gates
         if (session.iterationCount >= fresh.maxIterations) {
           await finalizeWithLimit(runId, session.id, "max_iterations");
           return;
         }
-        if (Date.now() - start > maxRuntimeMs) {
+        // Read from `fresh`, not from a value snapshotted before the loop:
+        // updateRunConfig writes maxRuntimeMinutes mid-run, emits an event and
+        // publishes on the control channel, and the running worker used to
+        // ignore all of it — a user who extended a run watched it die at the
+        // original limit anyway.
+        if (Date.now() - startMs > Math.max(60_000, fresh.maxRuntimeMinutes * 60_000)) {
           await finalizeWithLimit(runId, session.id, "max_runtime");
           return;
         }

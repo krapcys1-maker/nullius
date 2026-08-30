@@ -188,6 +188,22 @@ export interface RecallResult {
   latencyMs: number;
   /** True if a healthy provider responded but found nothing — distinct from a failed/degraded recall. */
   empty: boolean;
+  /**
+   * True when the recall could not be performed at all: connection refused,
+   * HTTP 500, a timeout, or a bank a rebuild has just deleted.
+   *
+   * `empty` promised this distinction and safeRecall broke it, returning
+   * `{ items: [], empty: true }` from its catch — so an unreachable memory
+   * service was indistinguishable from a bank that genuinely holds nothing on
+   * the topic. A run then produced its report as though hundreds of records of
+   * prior research did not exist, with one `warn` line as the only trace.
+   *
+   * Callers must branch on this before treating an empty result as a fact
+   * about the bank's contents.
+   */
+  degraded?: boolean;
+  /** Why the recall failed, when `degraded` is true. */
+  error?: string;
 }
 
 export interface MemoryStats {

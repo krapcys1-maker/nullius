@@ -195,6 +195,14 @@ export interface RetrievalPassRecord {
   failureReason?: string;
   documentsFound: number;
   verifiedArtifacts?: number;
+  /**
+   * How many searches this pass actually sent to the provider.
+   *
+   * `completed` used to be true whenever no failure was observed, which a pass
+   * that issued zero queries satisfies trivially. Recording the count makes
+   * "we searched and found nothing" checkable against "we sent nothing".
+   */
+  queriesIssued?: number;
 }
 
 /**

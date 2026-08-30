@@ -45,8 +45,13 @@ export async function safeRecall(
   try {
     return await provider.recall(query, options);
   } catch (err) {
-    logger.warn({ err: err instanceof Error ? err.message : String(err) }, "research memory recall failed — continuing without memory");
-    return { items: [], latencyMs: 0, empty: true };
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error({ err: message }, "research memory recall FAILED — this is not an empty bank");
+    // `empty: false` is the point. Empty means a healthy provider answered and
+    // had nothing; this is the provider not answering. Returning empty:true
+    // here made an unreachable memory service look exactly like a bank with no
+    // relevant records, and every caller downstream believed it.
+    return { items: [], latencyMs: 0, empty: false, degraded: true, error: message };
   }
 }
 

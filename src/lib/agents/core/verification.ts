@@ -52,9 +52,25 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: 
     });
     const toolCalls = await prisma.toolCall.count({ where: { runId, taskId } });
     if (sources === 0 && toolCalls === toolFailures && toolCalls > 0) {
-      // every source call failed — still passes only because failures are
-      // captured. We let the supervisor decide whether to retry.
-      return { passed: true, reason: "All source calls failed but were captured." };
+      // A pass where EVERY provider call failed is not a successful pass.
+      //
+      // This used to return passed:true, on the reasoning that the failures
+      // were at least captured and the supervisor could decide what to do.
+      // That reasoning stopped holding the moment logToolCall started writing
+      // handled failures into `error`: the 39-call HTTP 401 pass that made two
+      // runs meaningless now satisfies `toolCalls === toolFailures` exactly,
+      // and would be verified as successful — so the circuit breaker never
+      // trips, the supervisor advances, and the run proceeds to conclude
+      // things about a corpus it never retrieved.
+      //
+      // Failing here is what the circuit breaker exists for: three of these in
+      // a row is a provider that is not coming back, and the run should stop
+      // and say so rather than report on an empty corpus.
+      return {
+        passed: false,
+        reason: `All ${toolCalls} source call(s) failed; no documents were retrieved.`,
+        details: { toolCalls, toolFailures },
+      };
     }
     if (sources === 0 && toolCalls === 0) {
       return { passed: false, reason: "No source documents retrieved and no tool calls recorded." };

@@ -235,8 +235,10 @@ export async function runLiteratureRetrieval(ctx: AgentInvocation): Promise<Agen
     const perQueryMax = Math.max(1, Math.ceil(sourceQuota / Math.max(1, queries.length)));
 
     let providerFailure: string | undefined;
+    let queriesIssued = 0;
     for (const q of queries) {
       if (sourceCountByProvider[sid] >= sourceQuota) break;
+      queriesIssued++;
       const max = Math.min(sCfg.maxResults ?? 20, perQueryMax, sourceQuota - sourceCountByProvider[sid]);
       try {
         const result = await logToolCall(
@@ -268,14 +270,28 @@ export async function runLiteratureRetrieval(ctx: AgentInvocation): Promise<Agen
       }
     }
 
-    const failed = Boolean(providerFailure) && sourceCountByProvider[sid] === 0;
+    // "Completed" must mean work happened, not merely that no failure was
+    // seen. It used to be the default — true unless a failure was observed —
+    // and the query loop can run zero times, because `queries` is filtered
+    // against everything already in the ToolCall log. So: pass 1 issues 15
+    // github searches, all 401, provider correctly marked failed; the
+    // supervisor schedules a retry; pass 2 finds every query already
+    // "executed", issues nothing, observes no failure, and records
+    // `completed: true`. Completion is sticky across passes, so coverage then
+    // reports COMPLETE for a provider that never once answered — and
+    // MetaReview is told every required source was searched.
+    //
+    // A provider that failed at all is failed, even if one query slipped
+    // through: 14 auth failures and one lucky hit is not a searched provider.
+    const failed = Boolean(providerFailure);
     providerCoverage.push({
       provider: sid,
       attempted: true,
-      completed: !failed,
+      completed: !failed && queriesIssued > 0,
       failed,
       failureReason: providerFailure,
       documentsFound: sourceCountByProvider[sid] ?? 0,
+      queriesIssued,
     });
   }
 
