@@ -26,6 +26,9 @@ import "dotenv/config";
 import { prisma } from "../src/lib/db/prisma";
 import { isProcessWork } from "../src/lib/agents/core/mechanism-terms";
 import { repoFullNameOf } from "../src/lib/sources/code-inspection";
+// The same number both budget guards use — the raw sum counts unknown-cost
+// calls as free, so the audit and the gate would disagree about what a run cost.
+import { getModelCostUsd } from "../src/lib/runs/service";
 
 interface Finding {
   check: string;
@@ -372,6 +375,59 @@ async function checkIterationsDidWork(runId: string) {
   }
 }
 
+/**
+ * The audit must prove there is something to audit before it says anything is fine.
+ *
+ * Every other check here is a FALSIFIER: it looks for a contradiction and stays
+ * quiet when it finds none. Nine of them return early on absent data, three of
+ * those without even a note. So a run that died at iteration 1, or is still
+ * running, or produced no report at all, tripped nothing — and the script
+ * printed "All checks passed. This run's conclusions are consistent with its
+ * own record." and exited 0.
+ *
+ * That is this project's own disease in the tool built to detect it, and it is
+ * the worst possible place for it: this is the gate on whether real money gets
+ * spent, so a false clean is the most expensive output it can produce.
+ *
+ * These are PRECONDITIONS, not falsifiers. They assert presence.
+ */
+async function checkThereIsSomethingToAudit(runId: string, status: string) {
+  const TERMINAL = ["completed", "completed_with_limit", "failed", "cancelled"];
+  if (!TERMINAL.includes(status)) {
+    fail(
+      "run-not-terminal",
+      "CRITICAL",
+      `Run status is "${status}". An audit of a run that has not finished says nothing about the run that ` +
+        `will finish; do not read a clean result here as clearance to trust it.`,
+    );
+  }
+
+  const [reports, tasks, sources] = await Promise.all([
+    prisma.finalReport.count({ where: { runId } }),
+    prisma.agentTask.count({ where: { runId, status: { in: ["completed", "failed"] } } }),
+    prisma.sourceDocument.count({ where: { runId } }),
+  ]);
+
+  if (reports === 0) {
+    fail(
+      "no-final-report",
+      "CRITICAL",
+      `No final report. Seven of the checks below read the report and silently pass without it, so their ` +
+        `silence is absence of data, not absence of problems.`,
+    );
+  }
+  if (tasks === 0) {
+    fail("no-work-done", "CRITICAL", `No task finished. There is nothing here to be consistent with.`);
+  }
+  if (sources === 0) {
+    fail(
+      "no-sources-retrieved",
+      "CRITICAL",
+      `Zero source documents. Any conclusion this run reached was reached over an empty corpus.`,
+    );
+  }
+}
+
 async function auditRun(runId: string) {
   const run = await prisma.researchRun.findUnique({
     where: { id: runId },
@@ -385,6 +441,7 @@ async function auditRun(runId: string) {
   findings.length = 0;
   notes.length = 0;
 
+  await checkThereIsSomethingToAudit(runId, run.status);
   await checkEvidenceClassIsEarned(runId);
   await checkReportAgreesWithLedger(runId);
   await checkCoverageMatchesToolCalls(runId);
@@ -399,9 +456,9 @@ async function auditRun(runId: string) {
   await checkNoConclusionOnFailedProvider(runId);
   await checkIterationsDidWork(runId);
 
-  const cost = await prisma.modelCall.aggregate({ where: { runId }, _sum: { estimatedCostUsd: true } });
+  const cost = await getModelCostUsd(runId);
   console.log(`\n${"=".repeat(72)}`);
-  console.log(`run ${runId}  ${run.status}  ${run.error ?? "-"}  $${(cost._sum.estimatedCostUsd ?? 0).toFixed(3)}`);
+  console.log(`run ${runId}  ${run.status}  ${run.error ?? "-"}  ${cost.toFixed(3)}`);
   console.log("=".repeat(72));
 
   const critical = findings.filter((f) => f.severity === "CRITICAL");

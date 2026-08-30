@@ -5,8 +5,14 @@ import { runAgentJson } from "@/lib/agents/core/prompt";
 import { writeMemory } from "@/lib/agents/core/memory";
 import { emitEvent } from "@/lib/agents/core/events";
 import { retainRunOutputs } from "@/lib/research-memory/pipeline-bridge";
-import { assessSourceCoverage, gateTargetFindings, type TargetFinding } from "@/lib/agents/core/source-coverage";
-import { buildClaimLedger, renderClaimLedger } from "@/lib/agents/core/claim-ledger";
+import {
+  assessSourceCoverage,
+  gateTargetFindings,
+  maxEvidenceClassForSource,
+  type TargetFinding,
+} from "@/lib/agents/core/source-coverage";
+import { repoFullNameOf } from "@/lib/sources/code-inspection";
+import { buildClaimLedger, renderClaimLedger , inspectionDepthByRepo } from "@/lib/agents/core/claim-ledger";
 import type { AgentInvocation, AgentExecResult } from "./context";
 
 const ReportSchema = z.object({
@@ -423,6 +429,7 @@ export async function runMetaReview(
   // Research memory retain — no-op when disabled. Runs even for a partial
   // report: whatever real hypotheses/evidence/open-questions exist by this
   // point are still genuine, write-gate-eligible outputs.
+  const inspectionDepths = await inspectionDepthByRepo(run.id);
   const retention = await retainRunOutputs({
     runId: run.id,
     researchGoal: run.researchGoal,
@@ -434,11 +441,32 @@ export async function runMetaReview(
       summary: h.summary,
       mechanism: h.mechanism,
     })),
+    // The evidence class travels with the row. Without it, buildRunOutputRecords
+    // falls back to REPO_CLAIM/PAPER_CLAIM/HYPOTHESIS for every record, so
+    // `isVerifiedClass` is never true — and after the write gate was tightened
+    // to require a verifying class for NEGATIVE_EVIDENCE, that made BOTH
+    // NEGATIVE_EVIDENCE and VERIFIED_EVIDENCE unreachable. The memory bank's
+    // "PRIOR VERIFIED RESEARCH MEMORY" heading was permanently empty for
+    // anything this pipeline writes, and its negative-results heading likewise.
+    //
+    // The class needs no schema column: it is exactly what claim-ledger.ts
+    // already derives per evidence row from the source plus how deeply this run
+    // inspected that source's repository. Deriving it here uses the same two
+    // inputs meta-review has already loaded.
     evidence: evidence.map((e) => ({
       hypothesisId: e.hypothesisId,
       supportType: e.supportType,
       claim: e.claim,
       source: e.source ? { title: e.source.title, doi: e.source.doi, pmid: e.source.pmid, url: e.source.url } : null,
+      epistemicClass: e.source
+        ? maxEvidenceClassForSource(
+            e.source,
+            (() => {
+              const repo = e.source.sourceType === "github" ? repoFullNameOf(e.source.url, e.source.title) : null;
+              return repo ? inspectionDepths.get(repo) : undefined;
+            })(),
+          )
+        : undefined,
     })),
     openQuestions: data.openQuestions,
   });

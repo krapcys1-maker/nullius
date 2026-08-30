@@ -119,7 +119,36 @@ export async function ensureRunMemoryContext(runId: string, researchGoal: string
   // SHADOW_MEMORY_B are set; does not read or affect `result`/`contextText`
   // below, and runs even when Memory A's own recall was empty so a
   // production dead-end doesn't hide what Memory B would have found.
-  void shadowCompareRecall({ runId, query: researchGoal, aResult: result }).catch(() => {});
+  // A degraded recall must not reach the lab hooks at all.
+  //
+  // safeRecall returns `{items: [], empty: false, degraded: true}` when
+  // Hindsight is unreachable. Both hooks below record `aRecordIds: []` with no
+  // column for "A never answered", so analysis.ts then sees
+  // `bIds.length > 0 && aIds.length === 0` and reports B_RESCUE_CANDIDATE —
+  // "B found something A entirely missed", about a query A never asked. The
+  // shadow identity fix made these rows meaningful for the first time, so the
+  // false rescues now count toward the verdict.
+  if (result.degraded) {
+    await emitEvent({
+      runId,
+      agentName: "ResearchMemory",
+      eventType: "error",
+      title: "Prior memory unavailable — run proceeding without it",
+      message:
+        `Recall failed: ${result.error ?? "unknown error"}. This run's report must not be read as evidence ` +
+        `about what prior research did or did not establish, and no memory-lab comparison was recorded.`,
+      payload: { degraded: true, error: result.error },
+    }).catch(() => {});
+    return;
+  }
+
+  // Both hooks are given the SAME query A actually ran, not the raw goal.
+  // buildRecallQuery caps at 1000 characters because Hindsight rejects queries
+  // over 500 tokens with HTTP 400; passing the untruncated goal made every
+  // long-goal run manufacture a false "B is broken" row, against a queryHash
+  // that did not correspond to anything A had asked.
+  const labQuery = buildRecallQuery(researchGoal);
+  void shadowCompareRecall({ runId, query: labQuery, aResult: result }).catch(() => {});
 
   // SESSION_MEMORY_TRACE (docs/memory-lab/ARCHITECTURE.md §SESSION_MEMORY_TRACE)
   // — same fire-and-forget, self-guarding shape as the shadow call above,

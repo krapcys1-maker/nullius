@@ -23,7 +23,7 @@ import { repoFullNameOf } from "@/lib/sources/code-inspection";
  * with different vocabularies, and one pass finding the mechanism is not
  * undone by another that did not.
  */
-async function inspectionDepthByRepo(runId: string): Promise<Map<string, ArtifactDepth>> {
+export async function inspectionDepthByRepo(runId: string): Promise<Map<string, ArtifactDepth>> {
   const tasks = await prisma.agentTask.findMany({
     where: { runId, agentName: "VerificationAgent" },
     select: { output: true },

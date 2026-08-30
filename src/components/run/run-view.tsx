@@ -111,6 +111,15 @@ const TERMINAL_STATUSES = new Set([
 
 export function RunView(props: RunViewProps) {
   const router = useRouter();
+  /**
+   * The last control action the server refused, shown next to the controls.
+   *
+   * Without this there was nowhere to put a refusal, which is why every
+   * handler discarded the response: Stop returned 503 "not delivered to any
+   * worker" and the user saw a button that appeared to work while the run kept
+   * spending.
+   */
+  const [actionError, setActionError] = useState<string | null>(null);
   const [run, setRun] = useState<RunLike>(props.initialRun);
   const [session, setSession] = useState<SessionLike | null>(props.initialSession);
   const [events, setEvents] = useState<UiEvent[]>(props.initialEvents);
@@ -269,10 +278,39 @@ export function RunView(props: RunViewProps) {
     });
   };
 
+  /**
+   * Reports a control action that the server refused.
+   *
+   * Every handler below used to discard the response. `res.ok` was consulted
+   * only to decide whether to navigate after a duplicate. That was survivable
+   * while the API always returned 200 — and stopped being survivable the
+   * moment the service layer was fixed to tell the truth: interruptRun now
+   * returns 503 "interrupt_not_delivered" when no worker is subscribed, and
+   * pauseRun returns 409 when the job is already claimed.
+   *
+   * So the user pressed Stop, saw nothing, and the run kept spending. That is
+   * the exact symptom the service-layer fix was written to end, moved one
+   * layer up: a failure rendered as a success, which is this project's oldest
+   * defect wearing a button.
+   */
+  const reportIfFailed = async (res: Response, fallback: string): Promise<boolean> => {
+    if (res.ok) {
+      setActionError(null);
+      return true;
+    }
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    setActionError(body.error ? `${fallback} (${body.error})` : fallback);
+    return false;
+  };
+
   const doAction = (action: "pause" | "resume" | "cancel" | "duplicate") => {
     startTransition(async () => {
       const res = await fetch(`/api/runs/${run.id}/${action}`, { method: "POST" });
-      if (action === "duplicate" && res.ok) {
+      if (!(await reportIfFailed(res, `Could not ${action} this run.`))) {
+        await refreshAuxData();
+        return;
+      }
+      if (action === "duplicate") {
         const j = await res.json();
         router.push(`/runs/${j.run.id}`);
         return;
@@ -284,18 +322,22 @@ export function RunView(props: RunViewProps) {
 
   const doInterrupt = () => {
     startTransition(async () => {
-      await fetch(`/api/runs/${run.id}/interrupt`, { method: "POST" });
+      const res = await fetch(`/api/runs/${run.id}/interrupt`, { method: "POST" });
+      // The wording matters: the user needs to know the run is STILL RUNNING,
+      // not merely that a request failed.
+      await reportIfFailed(res, "Stop was not delivered to any worker — the run may still be spending.");
       await refreshAuxData();
     });
   };
 
   const doSkipCurrent = () => {
     startTransition(async () => {
-      await fetch(`/api/runs/${run.id}/skip`, {
+      const res = await fetch(`/api/runs/${run.id}/skip`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ currentOnly: true }),
       });
+      await reportIfFailed(res, "Skip was not delivered — the current step is still running.");
       await refreshAuxData();
     });
   };
@@ -487,6 +529,17 @@ export function RunView(props: RunViewProps) {
             }
             isTerminal={isTerminal}
           />
+
+          {actionError && (
+            // Beside the controls, not in a toast: the run is still spending,
+            // and a message that disappears is how this was invisible before.
+            <div
+              role="alert"
+              className="mx-4 mb-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+            >
+              {actionError}
+            </div>
+          )}
 
           <Composer
             value={inputValue}
