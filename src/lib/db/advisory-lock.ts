@@ -59,6 +59,24 @@ function lockKey(name: string): bigint {
  */
 const heldLocally = new Set<string>();
 
+/**
+ * Locks this process took and could not prove it gave back.
+ *
+ * `pg_advisory_unlock` does not raise when the session does not hold the lock —
+ * it RETURNS FALSE. The release used to discard that boolean, so the one
+ * failure mode this design actually has looked exactly like success: Prisma
+ * pools connections, the unlock ran on a connection that never took the lock,
+ * the query succeeded, the catch never fired, `heldLocally` was already
+ * cleared, and the lock stayed held on the original pooled connection until
+ * that connection closed.
+ *
+ * The next acquisition of the same name in the same process then failed with
+ * "held by another process" — about a lock held by this one. That sentence
+ * sends whoever reads it looking for a second rebuild that does not exist.
+ * Recording the orphan is what lets the second message tell the truth.
+ */
+const orphanedLocks = new Set<string>();
+
 export async function withAdvisoryLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
   if (heldLocally.has(name)) {
     throw new Error(
@@ -73,24 +91,52 @@ export async function withAdvisoryLock<T>(name: string, fn: () => Promise<T>): P
   `;
   if (!locked) {
     throw new Error(
-      `advisory lock "${name}" is held by another process — refusing to proceed. ` +
-        `A concurrent operation on the same resource is what leaves it half-written.`,
+      orphanedLocks.has(name)
+        ? `advisory lock "${name}" could not be taken, and THIS process previously failed to release it ` +
+          `(pg_advisory_unlock returned false — the unlock ran on a different pooled connection than the ` +
+          `acquire). The holder is almost certainly this process's own orphaned connection, not a second ` +
+          `operation. Restart the process to drop it; do not go looking for a concurrent rebuild.`
+        : `advisory lock "${name}" is held by another process — refusing to proceed. ` +
+          `A concurrent operation on the same resource is what leaves it half-written.`,
     );
   }
 
   heldLocally.add(name);
+  orphanedLocks.delete(name);
   try {
     return await fn();
   } finally {
     heldLocally.delete(name);
     try {
-      await prisma.$queryRaw`SELECT pg_advisory_unlock(${key}::bigint)`;
+      // Read the result. `pg_advisory_unlock` returns false rather than raising
+      // when the session issuing it is not the session holding the lock, which
+      // is the normal outcome whenever Prisma hands this query a different
+      // pooled connection than the acquire got. Discarding the boolean made
+      // that indistinguishable from a clean release.
+      const [{ released }] = await prisma.$queryRaw<{ released: boolean }[]>`
+        SELECT pg_advisory_unlock(${key}::bigint) AS released
+      `;
+      if (!released) {
+        orphanedLocks.add(name);
+        logger.error(
+          { name },
+          "advisory lock NOT released: pg_advisory_unlock returned false, meaning this connection does not " +
+            "hold it. Prisma pooled the release onto a different connection than the acquire; the lock stays " +
+            "held until that connection closes, and the next acquisition in this process will fail.",
+        );
+      }
     } catch (err) {
       // The lock is session-scoped and will be released when the connection
       // closes, so this is not fatal — but it must not be silent either.
+      orphanedLocks.add(name);
       logger.warn({ err: String(err), name }, "failed to release advisory lock");
     }
   }
+}
+
+/** For tests: the locks this process failed to prove it released. */
+export function _orphanedAdvisoryLocks(): string[] {
+  return [...orphanedLocks];
 }
 
 /** Lock names in use, so two callers cannot disagree by typo. */

@@ -88,6 +88,65 @@ export interface RunSessionOpts {
 }
 
 /**
+ * Abort reason stamped on the in-flight step when this worker loses its Redis
+ * run lock.
+ *
+ * The heartbeat used to call `currentController?.abort()` with no reason at
+ * all, so the abort was indistinguishable from a user pressing interrupt or
+ * skip: runAndCommit's catch recorded it as `aborted: interrupted` with
+ * ABORTED_KIND, the event read "Step aborted by user", and
+ * getConsecutiveFailureInfo() skips ABORTED_KIND rows outright. So losing the
+ * lock — infrastructure failure, and the case where a SECOND worker may now be
+ * running this same run — was invisible to the operator reading the log and to
+ * the circuit breaker counting failures, both of which were told a person had
+ * done it on purpose.
+ */
+export const LOCK_LOST_ABORT_REASON = "run_lock_lost";
+
+/** Aborts the in-flight step because this worker no longer holds the run lock. */
+export function abortForLostLock(controller: AbortController | null): void {
+  controller?.abort(new DOMException(LOCK_LOST_ABORT_REASON, "AbortError"));
+}
+
+/**
+ * How an aborted step should be recorded — the user's own action, or the loss
+ * of the lock that entitled this worker to run at all.
+ *
+ * Pure and exported so the distinction is testable without standing up Redis,
+ * a worker and a database.
+ */
+export function describeAbort(reasonStr: string): {
+  /** ABORTED_KIND keeps the row out of the breaker's tally; anything else counts. */
+  failureKind: string;
+  taskReason: string;
+  eventTitle: (agentName: string) => string;
+  eventMessage: string;
+} {
+  if (reasonStr === LOCK_LOST_ABORT_REASON) {
+    return {
+      // Deliberately NOT ABORTED_KIND. "transient" is the honest reading — a
+      // lost lock is usually a Redis blip or a slow heartbeat, and it may well
+      // succeed next time — but it must reach the breaker, because a worker
+      // that keeps losing its lock is a run that keeps paying twice.
+      failureKind: "transient",
+      taskReason: "run lock lost mid-step; another worker may hold this run",
+      eventTitle: (agentName) => `${agentName} aborted: run lock lost`,
+      eventMessage:
+        "This worker's Redis run lock expired or was taken over while the step was in flight, so the " +
+        "step was aborted to avoid two workers running the same run. This is infrastructure loss, not a " +
+        "user action.",
+    };
+  }
+  return {
+    // A user pressing skip is not the agent failing; the breaker skips these.
+    failureKind: ABORTED_KIND,
+    taskReason: `aborted: ${reasonStr}`,
+    eventTitle: (agentName) => `${agentName} aborted`,
+    eventMessage: `Step aborted by user (${reasonStr}).`,
+  };
+}
+
+/**
  * runSession — the durable supervisor loop.
  *
  * Invoked by the BullMQ worker for `research-runs` jobs. Keeps working until
@@ -193,12 +252,12 @@ export async function runSession({ runId }: RunSessionOpts): Promise<void> {
         if (!(await lock.renew(lockTtlMs))) {
           lockLost = true;
           logger.error({ runId }, "run lock lost — aborting to avoid a second worker on the same run");
-          currentController?.abort();
+          abortForLostLock(currentController);
         }
       } catch (err) {
         lockLost = true;
         logger.error({ err: String(err), runId }, "run lock renewal failed — aborting");
-        currentController?.abort();
+        abortForLostLock(currentController);
       }
       try {
         if (!session) return;
@@ -643,21 +702,30 @@ async function runAndCommit(
     });
   } catch (err) {
     if (isAbortError(err) || signal.aborted) {
-      // Aborted by user (interrupt or skip). This is not a failure; the
-      // supervisor will pick the next action on the next iteration.
+      // Two different things arrive here and used to be recorded as one: a
+      // user interrupt/skip, which is a deliberate successful action, and the
+      // loss of this worker's Redis run lock, which is infrastructure failure.
+      // See describeAbort() — the second was being logged as "Step aborted by
+      // user" and stamped ABORTED_KIND, which the circuit breaker skips.
       const reasonStr = signal.reason instanceof Error ? signal.reason.message : (signal.reason as string | undefined) ?? "interrupted";
-      // Stamped with an explicit kind so the circuit breaker can exclude it:
-      // a user pressing skip is not the agent failing.
-      await failTask(task.id, `aborted: ${reasonStr}`, { failureKind: ABORTED_KIND });
+      const abort = describeAbort(reasonStr);
+      await failTask(task.id, abort.taskReason, {
+        failureKind: abort.failureKind,
+        // A fingerprint only for the countable kind: ABORTED_KIND rows are
+        // skipped by the breaker anyway, and isCircuitOpen() ignores a null
+        // fingerprint, so a lost lock needs one to be counted at all.
+        failureFingerprint:
+          abort.failureKind === ABORTED_KIND ? undefined : [agentName, "abort", reasonStr].join("|"),
+      });
       await emitEvent({
         runId: run.id,
         sessionId: session.id,
         taskId: task.id,
         agentName,
         eventType: "task_aborted",
-        title: `${agentName} aborted`,
-        message: `Step aborted by user (${reasonStr}).`,
-        payload: { reason: reasonStr },
+        title: abort.eventTitle(agentName),
+        message: abort.eventMessage,
+        payload: { reason: reasonStr, failureKind: abort.failureKind },
       });
       return;
     }

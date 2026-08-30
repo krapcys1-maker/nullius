@@ -1,5 +1,5 @@
 import { env } from "@/lib/utils/env";
-import { fetchWithRetry } from "./http";
+import { fetchWithRetry, httpErrorStatus } from "./http";
 import type { NormalizedDocument, SourceHealth, SourceSearchInput, SourceSearchResult } from "./types";
 
 /**
@@ -72,15 +72,16 @@ export async function githubSearch(input: SourceSearchInput): Promise<SourceSear
       { acceptHeader: "application/vnd.github+json" },
     );
     // GitHub's rate-limit/auth-required responses come back as ordinary
-    // non-2xx JSON (often 403, not always 429/5xx), which fetchWithRetry
-    // doesn't treat as retryable -- check res.ok explicitly so a
-    // rate-limited run reports a diagnosable failure instead of a
-    // silent, indistinguishable-from-genuine "0 results".
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      failures.push({ source: "github.search_repositories", message: `HTTP ${res.status}: ${body.slice(0, 200)}` });
-      return { documents, failures };
-    }
+    // non-2xx JSON (often 403, not always 429/5xx), and they must reach
+    // `failures` rather than becoming a silent, indistinguishable-from-genuine
+    // "0 results".
+    //
+    // That check used to live here as `if (!res.ok)`. fetchWithRetry's expectOk
+    // now defaults to true and throws on any non-2xx, so the branch was
+    // unreachable — a local status check that had not run since expectOk
+    // landed, and reading it suggested the status was still handled here. The
+    // catch below records the identical information (the thrown message is
+    // "HTTP 403 from <url>: API rate limit exceeded").
     const json = (await res.json()) as { total_count?: number; items?: GithubRepoItem[] };
     const items = Array.isArray(json.items) ? json.items : [];
 
@@ -92,7 +93,17 @@ export async function githubSearch(input: SourceSearchInput): Promise<SourceSear
       let readme: string | undefined;
       if (readmeFetches < MAX_README_FETCHES) {
         readmeFetches++;
-        readme = await fetchReadme(fullName);
+        const attempt = await fetchReadme(fullName);
+        readme = attempt.text;
+        // The README fetch was the one place a provider-level failure could
+        // happen where nothing could see it: with an expired token the search
+        // endpoint still answers 200 while every README fetch 401s, and the run
+        // recorded `completed: true, documentsFound: 10` believing it had read
+        // ten READMEs. handledFailure cannot help — it only ever sees what
+        // reaches `failures`, and nothing was ever put there.
+        if (attempt.failure) {
+          failures.push({ source: `github.readme.${fullName}`, message: attempt.failure });
+        }
       }
 
       const year =
@@ -129,21 +140,41 @@ export async function githubSearch(input: SourceSearchInput): Promise<SourceSear
   }
 }
 
-/** Best-effort: a missing/unreadable README should never fail the whole search. */
-async function fetchReadme(fullName: string): Promise<string | undefined> {
+/**
+ * Fetches one README. A missing README must not fail the whole search — but an
+ * *unreadable* one must not be indistinguishable from a missing one either.
+ *
+ * This used to `catch { return undefined }` and report nothing, so every
+ * possible failure — 401 on an expired token, 403 on the rate limit, a network
+ * drop — arrived at the caller as "this repo has no README", the document was
+ * built from the short description instead, and the run recorded a completed
+ * search over READMEs it never read.
+ *
+ * A 404 is the exception, and deliberately so: it is GitHub answering that the
+ * repository has no README, which is a fact, not an outage. literature.ts marks
+ * a provider `failed` if it produces even one failure entry, so reporting the
+ * ordinary no-README case would take the whole GitHub provider down for the run
+ * — exactly the conflation this change exists to remove, facing the other way.
+ */
+async function fetchReadme(fullName: string): Promise<{ text?: string; failure?: string }> {
   try {
     const res = await fetchWithRetry(
       `${REPOS_BASE}/${fullName}/readme`,
       { method: "GET", headers: { ...authHeaders(), "X-GitHub-Api-Version": "2022-11-28" } },
       { acceptHeader: "application/vnd.github+json", maxAttempts: 1 },
     );
-    if (!res.ok) return undefined;
+    // No `if (!res.ok)` here: expectOk defaults to true, so a non-2xx has
+    // already been thrown and is handled in the catch below. See #9.
     const json = (await res.json()) as { content?: string; encoding?: string };
-    if (json.encoding !== "base64" || typeof json.content !== "string") return undefined;
+    if (json.encoding !== "base64" || typeof json.content !== "string") {
+      return { failure: `README for ${fullName}: unreadable payload (encoding ${String(json.encoding)})` };
+    }
     const text = Buffer.from(json.content, "base64").toString("utf-8");
-    return text.slice(0, README_CHAR_LIMIT);
-  } catch {
-    return undefined;
+    return { text: text.slice(0, README_CHAR_LIMIT) };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (httpErrorStatus(err) === 404) return {};
+    return { failure: `README for ${fullName}: ${message}` };
   }
 }
 
@@ -153,7 +184,14 @@ export async function githubHealth(): Promise<SourceHealth> {
     const res = await fetchWithRetry(
       `${SEARCH_BASE}?q=test&per_page=1`,
       { method: "GET", headers: { ...authHeaders(), "X-GitHub-Api-Version": "2022-11-28" } },
-      { acceptHeader: "application/vnd.github+json" },
+      // expectOk: false is what makes the res.ok check below a real check. This
+      // was the last health() probe still on the throwing default — the other
+      // six all opt out — so its status branch was unreachable and every non-2xx
+      // reached the caller as a thrown error string instead of a reachability
+      // report. Same dead-branch class as the two removed above; opting out is
+      // the fix here because this probe genuinely inspects status and never
+      // consumes a body.
+      { acceptHeader: "application/vnd.github+json", expectOk: false },
     );
     return { ok: res.ok, message: res.ok ? "ok" : `HTTP ${res.status}`, latencyMs: Date.now() - t0 };
   } catch (err) {

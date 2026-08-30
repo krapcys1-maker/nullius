@@ -78,6 +78,33 @@ describe("fetchWithRetry — which failures are worth repeating", () => {
     expect(calls).toBe(3);
   });
 
+  /**
+   * [2026-08-30] The deadline is deliberately left armed past the success path
+   * (the test below pins that), which also left it holding the Node event loop
+   * open for the full timeoutMs — 25s per request by default, and
+   * inspectRepository issues 14 requests per repository. unref keeps the
+   * deadline exactly as armed and removes only its claim on the loop.
+   */
+  it("unrefs the abort timer, so a still-armed deadline does not pin the event loop", async () => {
+    const unrefed: unknown[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    vi.stubGlobal("setTimeout", ((fn: () => void, ms?: number) => {
+      const handle = realSetTimeout(fn, ms) as unknown as { unref?: () => unknown };
+      const native = handle.unref?.bind(handle);
+      handle.unref = () => {
+        unrefed.push(handle);
+        return native?.();
+      };
+      return handle;
+    }) as unknown as typeof setTimeout);
+    vi.stubGlobal("fetch", vi.fn(async () => response(200, "ok")));
+
+    const res = await fetchWithRetry("https://api.example.com/x", { method: "GET" }, { maxAttempts: 1, timeoutMs: 50 });
+
+    expect(res.status).toBe(200);
+    expect(unrefed).toHaveLength(1);
+  });
+
   it("keeps the abort deadline armed after headers arrive, so a stalled body still fails", async () => {
     // The response resolves immediately (headers), then the body never
     // settles. Only a timer that outlives the fetch() resolution can end this.

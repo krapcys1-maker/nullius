@@ -20,6 +20,28 @@ export function bullConnection(): Redis {
   _connection = new IORedis(url, {
     maxRetriesPerRequest: null,
     enableReadyCheck: true,
+    // ioredis only flushes its pending command queue with an error when
+    // `maxRetriesPerRequest` is a NUMBER. With it set to null (which BullMQ
+    // requires) and the offline queue left at its default `true`, a command
+    // issued while the socket is not writable is buffered and retried forever:
+    // it neither resolves nor rejects. `queue.add` then hangs instead of
+    // throwing, and every compensation built on that rejection — createRun's
+    // "mark failed and remove the job", resumeRun's "restore paused",
+    // appendRunMessage's "restore the completion record" — is unreachable code.
+    // A request that hangs forever is worse than one that 503s.
+    //
+    // Safe for BullMQ's own traffic: Queue/QueueEvents await their connection's
+    // ready state before issuing any command, so this only rejects commands
+    // sent after a connection that WAS up went away — exactly the case the
+    // compensations exist for.
+    //
+    // Caveat worth knowing: BullMQ builds the Worker's blocking connection by
+    // calling `.duplicate()` on this instance, which copies these options, so
+    // the worker's BRPOPLPUSH connection inherits the same fail-fast policy.
+    // That is not distinguishable from here — workers/index.ts passes this very
+    // client — and a blocking read that fails fast is retried by BullMQ's own
+    // loop, so the trade is deliberate.
+    enableOfflineQueue: false,
   });
   return _connection;
 }

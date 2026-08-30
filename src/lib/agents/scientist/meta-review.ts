@@ -12,7 +12,12 @@ import {
   type TargetFinding,
 } from "@/lib/agents/core/source-coverage";
 import { repoFullNameOf } from "@/lib/sources/code-inspection";
-import { buildClaimLedger, renderClaimLedger , inspectionDepthByRepo } from "@/lib/agents/core/claim-ledger";
+import {
+  buildClaimLedger,
+  renderClaimLedger,
+  inspectionDepthByRepo,
+  promotedDepthFor,
+} from "@/lib/agents/core/claim-ledger";
 import type { AgentInvocation, AgentExecResult } from "./context";
 
 const ReportSchema = z.object({
@@ -326,6 +331,36 @@ export async function runMetaReview(
   // anything constructing this data by hand (tests, a replayed report, an
   // older persisted payload) can legitimately omit the field.
   const targetFindings = gateTargetFindings(data.targetFindings ?? [], coverage);
+
+  // The gate is only as good as the data it is given, and `targetFindings`
+  // defaults to []. Nothing requires the model to fill it, or to fill it with
+  // as many entries as the goal names targets — so a report that simply omits
+  // it is gated on nothing at all, and its per-target negatives ride along in
+  // `unresolvedGaps` prose exactly as they did in run cmtfahu4h, which is the
+  // run this whole mechanism was built for. An empty list plus incomplete
+  // coverage is the reproduction, not an edge case.
+  //
+  // The caveat is attached to the rendered gaps rather than suppressing them:
+  // the gaps themselves are real and worth reading, and deleting them would
+  // trade one silent distortion for another. What is not supportable is
+  // reading them as conclusions about the world.
+  const gapsUngated = !coverage.complete && targetFindings.length === 0 && data.unresolvedGaps.length > 0;
+  if (gapsUngated) {
+    await emitEvent({
+      runId: run.id,
+      sessionId: ctx.session.id,
+      taskId: ctx.task.id,
+      agentName: "MetaReviewAgent",
+      eventType: "warning",
+      title: "Unresolved gaps rendered without per-target coverage gating",
+      message:
+        `Source coverage is incomplete (${coverage.gapSummary}) and the report returned no targetFindings, ` +
+        `so the ${data.unresolvedGaps.length} unresolved gap(s) could not be checked against coverage. Any ` +
+        `"no candidate for X" statement among them is INCONCLUSIVE_COVERAGE, not a negative result.`,
+      payload: { gapSummary: coverage.gapSummary, unresolvedGaps: data.unresolvedGaps },
+    });
+  }
+
   const gatedTargets = targetFindings.filter((t) => t.gatedFrom);
   if (gatedTargets.length > 0) {
     await emitEvent({
@@ -373,6 +408,7 @@ export async function runMetaReview(
     verdictOverridden,
     proposedVerdict,
     targetFindings,
+    gapsUngated,
   });
 
   const report = await prisma.finalReport.create({
@@ -463,7 +499,11 @@ export async function runMetaReview(
             e.source,
             (() => {
               const repo = e.source.sourceType === "github" ? repoFullNameOf(e.source.url, e.source.title) : null;
-              return repo ? inspectionDepths.get(repo) : undefined;
+              // Same per-claim rule the ledger applies: an inspection promotes
+              // only the claims whose text names something it actually
+              // matched. Without it, retained memory records inherit the same
+              // repository-wide inflation the ledger was fixed for.
+              return promotedDepthFor(repo ? inspectionDepths.get(repo) : undefined, e.claim);
             })(),
           )
         : undefined,
@@ -560,6 +600,7 @@ function renderMarkdown({
   proposedVerdict,
   claimLedger,
   targetFindings,
+  gapsUngated,
 }: {
   run: any;
   data: z.infer<typeof ReportSchema>;
@@ -572,6 +613,8 @@ function renderMarkdown({
   proposedVerdict: string;
   claimLedger: Awaited<ReturnType<typeof buildClaimLedger>>;
   targetFindings: TargetFinding[];
+  /** Coverage is incomplete and no per-target findings existed to gate. */
+  gapsUngated: boolean;
 }): string {
   const lines: string[] = [];
   lines.push(`# ${data.title}`);
@@ -633,7 +676,12 @@ function renderMarkdown({
     lines.push("| Claim | Stance | Supporting | Contradicting | Best evidence class |");
     lines.push("|---|---|---|---|---|");
     for (const c of claimLedger.entries.slice(0, 25)) {
-      const clip = (t: string) => t.replace(/\|/g, "\|").slice(0, 110);
+      // `"\\|"`, not `"\|"`. In a JS string literal "\|" collapses to "|", so
+      // this replaced every pipe with itself and escaped nothing: one claim
+      // containing a pipe shifted every cell in the row after it, silently
+      // misattributing stance, source counts and evidence class. Its siblings
+      // (the targetFindings clip above, escapeMd below) had it right.
+      const clip = (t: string) => t.replace(/\|/g, "\\|").slice(0, 110);
       lines.push(
         `| ${clip(c.claim)} | \`${c.stance}\` | ${c.support.length} | ${c.contradict.length} | \`${c.bestEvidenceClass}\` |`,
       );
@@ -743,6 +791,21 @@ function renderMarkdown({
 
   if (data.unresolvedGaps.length) {
     lines.push("## Unresolved gaps");
+    // Run cmtfahu4h asserted "No candidate for assistant-turn representation
+    // loss (A) with required evidence" here, in prose, while every one of its
+    // 39 GitHub searches had returned HTTP 401. targetFindings exists so that
+    // per-target claim can be gated as data — but it defaults to [], and when
+    // it is empty nothing gates anything and this list renders verbatim. The
+    // caveat is the gate's verdict for the one case the gate cannot reach.
+    if (gapsUngated) {
+      lines.push(
+        `> ⚠️ **\`INCONCLUSIVE_COVERAGE\`.** This report returned no per-target findings, and source ` +
+          `coverage is incomplete (${escapeMd(coverage.gapSummary)}). Any statement below that reads as ` +
+          `"nothing exists for X" is a statement about this run's coverage, not about the world — the ` +
+          `sources that would have decided it were never successfully searched.`,
+      );
+      lines.push("");
+    }
     for (const g of data.unresolvedGaps) lines.push(`- ${g}`);
     lines.push("");
   }

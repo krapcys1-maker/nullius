@@ -30,15 +30,21 @@ import { repoFullNameOf } from "../src/lib/sources/code-inspection";
 // calls as free, so the audit and the gate would disagree about what a run cost.
 import { getModelCostUsd } from "../src/lib/runs/service";
 
-interface Finding {
+export interface Finding {
   check: string;
   severity: "CRITICAL" | "HIGH" | "INFO";
   detail: string;
   examples: string[];
 }
 
-const findings: Finding[] = [];
+export const findings: Finding[] = [];
 const notes: string[] = [];
+
+/** For tests that exercise a single check in isolation. */
+export function _resetAuditFindings(): void {
+  findings.length = 0;
+  notes.length = 0;
+}
 
 function fail(check: string, severity: Finding["severity"], detail: string, examples: string[] = []) {
   findings.push({ check, severity, detail, examples });
@@ -242,17 +248,29 @@ async function checkNoProcessWorkDispatched(runId: string) {
 }
 
 /** Spend that was never recorded is spend both budget guards are blind to. */
-async function checkCostIsFullyAccounted(runId: string) {
+export async function checkCostIsFullyAccounted(runId: string) {
   const unknown = await prisma.modelCall.count({ where: { runId, estimatedCostUsd: null } });
   const total = await prisma.modelCall.count({ where: { runId } });
-  if (unknown > 0) {
-    fail(
-      "cost-accounting",
-      unknown > total * 0.1 ? "HIGH" : "INFO",
-      `${unknown} of ${total} model call(s) recorded no cost. Each still consumed input tokens on the ` +
-        `provider's side; both the in-run gate and the external guard read the same sum.`,
-    );
-  }
+  if (unknown === 0) return;
+
+  // Any unaccounted call on a capped run is HIGH, not INFO.
+  //
+  // The 10% band graded a run with 9% of its calls carrying no cost as INFO,
+  // and the exit code counts only critical + high — so a run whose budget gate
+  // was blind to nearly a tenth of its own spend gated clean and was accepted.
+  // The cap is the promise this run cost at most $X; the promise is only as
+  // good as the sum it is checked against, and every one of these calls is
+  // missing from that sum. On an uncapped run nothing is being violated, so the
+  // band still applies there.
+  const run = await prisma.researchRun.findUnique({ where: { id: runId }, select: { maxModelCostUsd: true } });
+  const capped = run?.maxModelCostUsd != null;
+  fail(
+    "cost-accounting",
+    capped || unknown > total * 0.1 ? "HIGH" : "INFO",
+    `${unknown} of ${total} model call(s) recorded no cost. Each still consumed input tokens on the ` +
+      `provider's side; both the in-run gate and the external guard read the same sum.` +
+      (capped ? ` This run is capped at $${run!.maxModelCostUsd!.toFixed(4)}, so that cap was enforced against an incomplete total.` : ""),
+  );
 }
 
 /**
@@ -361,16 +379,31 @@ async function checkNoConclusionOnFailedProvider(runId: string) {
 }
 
 /** An iteration that produced no durable row bought nothing. */
-async function checkIterationsDidWork(runId: string) {
-  const session = await prisma.agentSession.findFirst({ where: { runId }, select: { iterationCount: true } });
+export async function checkIterationsDidWork(runId: string) {
+  // Every session, summed — and ordered, like every other query here.
+  //
+  // This used to be `findFirst` with no `orderBy`, comparing ONE session's
+  // iterationCount against ALL of the run's tasks. A run is resumed by pausing,
+  // by a follow-up message, and by the stale-session scan, and each resume can
+  // mint a session. So on any resumed run the denominator was one session's
+  // iterations while the numerator was every session's tasks: the ratio was
+  // inflated by exactly the factor that makes this check interesting, and it
+  // could not fire on the runs it was written for. Which session `findFirst`
+  // returned was also unspecified, so the number moved on its own.
+  const sessions = await prisma.agentSession.findMany({
+    where: { runId },
+    orderBy: { createdAt: "desc" },
+    select: { iterationCount: true },
+  });
+  const iterations = sessions.reduce((sum, s) => sum + s.iterationCount, 0);
   const tasks = await prisma.agentTask.count({ where: { runId, status: { in: ["completed", "failed"] } } });
-  if (!session || session.iterationCount === 0) return;
-  if (tasks < session.iterationCount * 0.5) {
+  if (iterations === 0) return;
+  if (tasks < iterations * 0.5) {
     fail(
       "iterations-without-work",
       "HIGH",
-      `${session.iterationCount} iterations produced only ${tasks} finished tasks. Iterations that dispatch ` +
-        `nothing still count against the budget that ends the run.`,
+      `${iterations} iterations across ${sessions.length} session(s) produced only ${tasks} finished tasks. ` +
+        `Iterations that dispatch nothing still count against the budget that ends the run.`,
     );
   }
 }
@@ -504,9 +537,15 @@ async function main() {
   process.exit(bad > 0 ? 1 : 0);
 }
 
-main()
-  .catch((e) => {
-    console.error(e);
-    process.exit(2);
-  })
-  .finally(() => prisma.$disconnect());
+// Only when executed as a script: tests import the individual checks, and an
+// unconditional main() with no argv calls process.exit(1) and takes the test
+// runner down with it. Same guard scripts/cost-guard.ts already uses.
+const entry = (process.argv[1] ?? "").replace(/\\/g, "/");
+if (/\/audit-run\.[cm]?ts$/.test(entry)) {
+  main()
+    .catch((e) => {
+      console.error(e);
+      process.exit(2);
+    })
+    .finally(() => prisma.$disconnect());
+}

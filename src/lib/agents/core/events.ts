@@ -42,6 +42,11 @@ export interface EmitEventInput {
     | "config_updated"
     | "step_skipped"
     | "info"
+    // Between "info" and "error": nothing failed, but something in the report
+    // cannot be read at face value. Collapsing it into "info" is how a caveat
+    // about an ungated conclusion ends up indistinguishable from a diagnostic
+    // line nobody reads.
+    | "warning"
     | "error";
   title: string;
   message: string;

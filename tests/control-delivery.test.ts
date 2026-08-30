@@ -16,6 +16,11 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 
 const { redisMock } = vi.hoisted(() => ({
   redisMock: {
+    // publishControl waits for the socket before its first command (the pub
+    // client runs with enableOfflineQueue: false, so a command issued before
+    // the connection is writable is rejected outright). These cases are about
+    // failures on an ALREADY-ESTABLISHED connection, which is what "ready" is.
+    status: "ready",
     publish: vi.fn(),
     subscribe: vi.fn(),
     unsubscribe: vi.fn().mockResolvedValue(undefined),

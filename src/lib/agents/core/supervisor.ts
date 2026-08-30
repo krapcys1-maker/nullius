@@ -151,7 +151,15 @@ export async function readSupervisorState(run: ResearchRun, session: AgentSessio
       // pass that issues nothing, leaves the recommendation standing, and
       // schedules it again next iteration. Same no-op loop as run cmt8n5d2j…,
       // reached through the escape hatch that was added to break it.
-      hasNewQueries: hasPendingQueries((e.payload as { queries?: unknown } | null)?.queries, executedQueries),
+      // `anyProvider`, deliberately: this asks the run-wide question "is there
+      // a topic nobody has searched at all?", which is what decides whether
+      // another retrieval pass could accomplish anything new. Per-provider
+      // coverage is a separate question, answered by
+      // providersNeedingRetrieval() above.
+      hasNewQueries: hasPendingQueries(
+        (e.payload as { queries?: unknown } | null)?.queries,
+        executedQueries.anyProvider,
+      ),
     })),
   };
 }

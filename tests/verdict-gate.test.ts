@@ -219,6 +219,110 @@ describe("mechanism profiles reach the report", () => {
   });
 });
 
+// [2026-08-30] targetFindings defaults to [], and nothing requires the model to
+// populate it or to match the number of targets the goal names. When it is
+// empty NO gating happens at all and unresolvedGaps renders verbatim — which
+// reproduces run cmtfahu4h after the fix built to stop it: "No candidate for
+// assistant-turn representation loss (A) with required evidence", asserted as
+// prose, on a run whose 39 GitHub searches all returned HTTP 401.
+describe("unresolved gaps cannot pass as conclusions when nothing gated them", () => {
+  function modelReturnsGaps(gaps: string[], targetFindings: unknown[] = []) {
+    runAgentJsonMock.mockResolvedValue({
+      data: {
+        title: "A report title here",
+        executiveSummary: "x".repeat(60),
+        topHypothesesNarrative: "y".repeat(60),
+        bestHypothesis: { id: "h1", title: "H1", rationale: "r" },
+        evidenceTable: [],
+        contradictoryEvidence: [],
+        unsupportedClaims: [],
+        nextExperimentsHighLevel: ["next"],
+        falsificationCriteria: ["falsify"],
+        limitations: ["limit"],
+        openQuestions: ["open"],
+        unresolvedGaps: gaps,
+        mechanismProfiles: [],
+        candidateVerdict: "CANDIDATES_FOUND",
+        targetFindings,
+      },
+    });
+  }
+
+  const V12_GAPS = [
+    "No candidate for assistant-turn representation loss (A) with required evidence.",
+    "No candidate for temporal representation loss (C) with required evidence.",
+  ];
+
+  it("prefixes the rendered gaps with the INCONCLUSIVE_COVERAGE caveat", async () => {
+    modelReturnsGaps(V12_GAPS);
+    coverage({
+      verdict: "RETRIEVAL_FAILED",
+      complete: false,
+      failedProviders: ["github"],
+      requiredClasses: ["CODE_VERIFIED"],
+      gapSummary: "required provider(s) failed: github (HTTP 401: Bad credentials)",
+    });
+
+    await run();
+
+    const md = createdReports[0].markdown as string;
+    const gapsAt = md.indexOf("## Unresolved gaps");
+    expect(gapsAt).toBeGreaterThan(-1);
+    const section = md.slice(gapsAt);
+    expect(section, "the gaps were rendered with no coverage caveat at all").toContain("INCONCLUSIVE_COVERAGE");
+    expect(section).toContain("HTTP 401");
+    // The caveat has to precede the gaps it qualifies, not trail them.
+    expect(section.indexOf("INCONCLUSIVE_COVERAGE")).toBeLessThan(section.indexOf(V12_GAPS[0]));
+  });
+
+  it("emits a warning event naming the ungated gaps", async () => {
+    modelReturnsGaps(V12_GAPS);
+    coverage({
+      verdict: "RETRIEVAL_FAILED",
+      complete: false,
+      failedProviders: ["github"],
+      gapSummary: "required provider(s) failed: github (HTTP 401: Bad credentials)",
+    });
+
+    await run();
+
+    const warned = emitEventMock.mock.calls.find((c) => c[0]?.eventType === "warning");
+    expect(warned, "an ungated set of gaps was rendered with nothing recorded about it").toBeDefined();
+    expect(warned![0].payload.unresolvedGaps).toEqual(V12_GAPS);
+  });
+
+  it("adds no caveat when coverage is complete", async () => {
+    // A genuine negative on a fully-searched corpus is a real result and must
+    // read as one; a caveat added unconditionally would destroy it.
+    modelReturnsGaps(V12_GAPS);
+    coverage({ complete: true, verdict: "COVERAGE_COMPLETE" });
+
+    await run();
+
+    expect(createdReports[0].markdown as string).not.toContain("INCONCLUSIVE_COVERAGE");
+  });
+
+  it("adds no caveat when per-target findings exist, since the gate has already run", async () => {
+    modelReturnsGaps(["Corpus is thin on temporal benchmarks."], [
+      { target: "A: assistant-turn representation loss", outcome: "NO_CANDIDATE_FOUND", rationale: "nothing qualified" },
+    ]);
+    coverage({
+      verdict: "RETRIEVAL_FAILED",
+      complete: false,
+      failedProviders: ["github"],
+      gapSummary: "required provider(s) failed: github (HTTP 401: Bad credentials)",
+    });
+
+    await run();
+
+    const md = createdReports[0].markdown as string;
+    const gapsAt = md.indexOf("## Unresolved gaps");
+    expect(md.slice(gapsAt)).not.toContain("INCONCLUSIVE_COVERAGE");
+    // …and the gate itself did fire, on the data it was actually given.
+    expect(createdReports[0].json.targetFindings[0].outcome).toBe("INCONCLUSIVE_COVERAGE");
+  });
+});
+
 describe("[3] required provider failed", () => {
   it("overrides a no-candidates verdict to RETRIEVAL_FAILED", async () => {
     modelProposes("ZERO_QUALIFYING_CANDIDATES");
@@ -232,6 +336,56 @@ describe("[3] required provider failed", () => {
 
     await run();
     expect(createdReports[0].json.candidateVerdict).toBe("RETRIEVAL_FAILED");
+  });
+});
+
+// [2026-08-30] `const clip = (t) => t.replace(/\|/g, "\|")` is not an escape.
+// In a JS string literal "\|" collapses to "|", so every pipe was replaced
+// with itself and a claim containing one shifted every cell in its row —
+// stance, source counts and evidence class all misattributed, silently. The
+// siblings in the same file (the targetFindings clip, escapeMd) use "\\|".
+describe("a pipe inside a claim does not shift the claim-ledger table", () => {
+  it("escapes pipes in the rendered claim cell", async () => {
+    const { prisma } = await import("@/lib/db/prisma");
+    const CLAIM = "Recall@2 | MuSiQue improves under graph expansion";
+    vi.mocked(prisma.evidence.findMany).mockResolvedValue([
+      {
+        id: "e1",
+        runId: "r1",
+        hypothesisId: "h1",
+        claim: CLAIM,
+        supportType: "supports",
+        quote: null,
+        confidence: 0.8,
+        createdAt: new Date(),
+        source: {
+          id: "src1",
+          title: "A paper",
+          sourceType: "openalex",
+          abstract: "x".repeat(400),
+          url: null,
+          doi: null,
+          pmid: null,
+        },
+      },
+    ] as never);
+    modelProposes("CANDIDATES_FOUND");
+    coverage({ complete: true, verdict: "COVERAGE_COMPLETE" });
+
+    try {
+      await run();
+
+      const md = createdReports[0].markdown as string;
+      const row = md.split("\n").find((l) => l.includes("Recall@2"))!;
+      expect(row, "the claim-ledger row is missing entirely").toBeDefined();
+      expect(row, "the pipe inside the claim was not escaped, so every cell after it shifted").toContain(
+        "Recall@2 \\| MuSiQue",
+      );
+      // Five columns, so six pipes delimit them; an unescaped claim pipe makes seven.
+      expect(row.split(/(?<!\\)\|/).length - 1).toBe(6);
+    } finally {
+      vi.mocked(prisma.evidence.findMany).mockResolvedValue([] as never);
+    }
   });
 });
 

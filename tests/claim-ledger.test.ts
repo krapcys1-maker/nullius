@@ -69,8 +69,17 @@ async function addSource(
   });
 }
 
-/** Persists one verification pass's inspections exactly as runVerification does. */
-async function recordInspections(runId: string, codeInspections: { repo: string; depth: string }[]) {
+/**
+ * Persists one verification pass's inspections exactly as runVerification does
+ * — including `matches`, each carrying the `matchedTerm` that justified the
+ * depth. The terms are load-bearing: a promotion is scoped to the claims whose
+ * text names something the inspection actually found, so a fixture without
+ * them describes an inspection that established nothing.
+ */
+async function recordInspections(
+  runId: string,
+  codeInspections: { repo: string; depth: string; terms?: string[] }[],
+) {
   const session = await prisma.agentSession.create({ data: { runId } });
   return prisma.agentTask.create({
     data: {
@@ -80,7 +89,19 @@ async function recordInspections(runId: string, codeInspections: { repo: string;
       title: "verification",
       description: "fixture",
       status: "completed",
-      output: { codeInspections } as object,
+      output: {
+        codeInspections: codeInspections.map((i) => ({
+          repo: i.repo,
+          depth: i.depth,
+          matches: (i.terms ?? []).map((term, n) => ({
+            file: `src/file${n}.py`,
+            line: 22 + n,
+            symbol: null,
+            matchedTerm: term,
+            snippet: `# ${term}`,
+          })),
+        })),
+      } as object,
     },
   });
 }
@@ -197,8 +218,16 @@ describe("claim ledger aggregates across sources", () => {
       type: "github",
       url: "https://github.com/owner/repo",
     });
-    await recordInspections(runId, [{ repo: "owner/repo", depth: "CODE_INSPECTED" }]);
-    await addEvidence(runId, hypothesisId, "the repo implements the mechanism", "supports", repo.id);
+    await recordInspections(runId, [
+      { repo: "owner/repo", depth: "CODE_INSPECTED", terms: ["personalized pagerank"] },
+    ]);
+    await addEvidence(
+      runId,
+      hypothesisId,
+      "the repo implements personalized pagerank over a document graph",
+      "supports",
+      repo.id,
+    );
 
     const ledger = await buildClaimLedger(runId);
 
@@ -206,6 +235,64 @@ describe("claim ledger aggregates across sources", () => {
       ledger.entries[0].bestEvidenceClass,
       "an inspection this run performed never reached the claim it supports",
     ).toBe("CODE_VERIFIED");
+  });
+
+  // [2026-08-30] The EXTERNAL_MEASURED inflation of run cmtfoj5cy, surviving
+  // one class lower the fix written for it. The promotion was keyed by
+  // REPOSITORY, so one match on "personalized pagerank" in one file promoted
+  // every claim citing that repo — including "SeCom uses prompt compression to
+  // denoise memory retrieval", which the inspection established nothing about.
+  // An inspection is evidence for the mechanism it found, not for everything
+  // else that happens to live in the same repository.
+  it("promotes only the claims the inspection actually bears on, not every claim citing the repo", async () => {
+    const { runId, hypothesisId } = await fixture();
+    const repo = await addSource(runId, "owner/repo", {
+      type: "github",
+      url: "https://github.com/owner/repo",
+    });
+    await recordInspections(runId, [
+      { repo: "owner/repo", depth: "CODE_INSPECTED", terms: ["personalized pagerank"] },
+    ]);
+    await addEvidence(
+      runId,
+      hypothesisId,
+      "the system ranks candidates with personalized pagerank",
+      "supports",
+      repo.id,
+    );
+    await addEvidence(
+      runId,
+      hypothesisId,
+      "SeCom uses prompt compression to denoise memory retrieval",
+      "supports",
+      repo.id,
+    );
+
+    const ledger = await buildClaimLedger(runId);
+
+    const matched = ledger.entries.find((e) => e.claim.includes("pagerank"))!;
+    const unrelated = ledger.entries.find((e) => e.claim.includes("prompt compression"))!;
+    expect(matched.bestEvidenceClass).toBe("CODE_VERIFIED");
+    expect(
+      unrelated.bestEvidenceClass,
+      "a claim the inspection said nothing about inherited the inspection's class",
+    ).toBe("REPO_CLAIM");
+  });
+
+  it("does not promote when the inspection recorded no matched terms at all", async () => {
+    // An inspection whose provenance was not persisted cannot justify a class.
+    // "We probably read something relevant" is exactly the reasoning this
+    // module exists to refuse.
+    const { runId, hypothesisId } = await fixture();
+    const repo = await addSource(runId, "owner/repo", {
+      type: "github",
+      url: "https://github.com/owner/repo",
+    });
+    await recordInspections(runId, [{ repo: "owner/repo", depth: "CODE_INSPECTED" }]);
+    await addEvidence(runId, hypothesisId, "the repo implements the mechanism", "supports", repo.id);
+
+    const ledger = await buildClaimLedger(runId);
+    expect(ledger.entries[0].bestEvidenceClass).toBe("REPO_CLAIM");
   });
 
   it("does not promote when the inspected repo name and the stored source disagree", async () => {
@@ -218,8 +305,16 @@ describe("claim ledger aggregates across sources", () => {
       type: "github",
       url: "https://github.com/owner/repo",
     });
-    await recordInspections(runId, [{ repo: "someone-else/other-repo", depth: "CODE_INSPECTED" }]);
-    await addEvidence(runId, hypothesisId, "a claim about a repo nobody opened", "supports", repo.id);
+    await recordInspections(runId, [
+      { repo: "someone-else/other-repo", depth: "CODE_INSPECTED", terms: ["reciprocal rank fusion"] },
+    ]);
+    await addEvidence(
+      runId,
+      hypothesisId,
+      "a claim about reciprocal rank fusion in a repo nobody opened",
+      "supports",
+      repo.id,
+    );
 
     const ledger = await buildClaimLedger(runId);
     expect(ledger.entries[0].bestEvidenceClass).toBe("REPO_CLAIM");
@@ -231,8 +326,10 @@ describe("claim ledger aggregates across sources", () => {
       type: "github",
       url: "https://github.com/owner/repo",
     });
-    await recordInspections(runId, [{ repo: "owner/repo", depth: "README_READ" }]);
-    await addEvidence(runId, hypothesisId, "the readme says it does this", "supports", repo.id);
+    await recordInspections(runId, [
+      { repo: "owner/repo", depth: "README_READ", terms: ["spreading activation"] },
+    ]);
+    await addEvidence(runId, hypothesisId, "the readme says it does spreading activation", "supports", repo.id);
 
     const ledger = await buildClaimLedger(runId);
     expect(ledger.entries[0].bestEvidenceClass).toBe("REPO_CLAIM");

@@ -116,9 +116,21 @@ export async function runEvolution(
 
   const validIds = new Set(top.map((t) => t.id));
   const ids: string[] = [];
+  // Counted, not merely skipped. A model that shortens or invents every parent
+  // id loses its entire output here, and the run then reported "Evolution
+  // produced no new hypotheses" — indistinguishable from an agent that tried
+  // and produced nothing, deterministic-fingerprinted, and three of those open
+  // the circuit. verification.ts has carried a branch for the
+  // `invalid_parent_ids` sentinel since the decline union was written; nothing
+  // ever set it, so the branch was unreachable and the real cause (a prompt
+  // problem) stayed hidden behind a message about an agent doing nothing.
+  let droppedForBadParents = 0;
   for (const e of data.evolved.slice(0, remaining)) {
     const parents = e.parentIds.filter((pid) => validIds.has(pid));
-    if (parents.length === 0) continue;
+    if (parents.length === 0) {
+      droppedForBadParents++;
+      continue;
+    }
     const overall =
       0.25 * e.scores.novelty +
       0.2 * e.scores.feasibility +
@@ -160,6 +172,17 @@ export async function runEvolution(
       .join("\n"),
     importanceScore: 0.75,
   });
+
+  // Only when NOTHING survived and something was dropped. A pass that stored
+  // even one hypothesis worked; a pass that stored none and dropped none had
+  // an empty model response, which is a different failure and must keep
+  // reporting itself as one.
+  if (ids.length === 0 && droppedForBadParents > 0) {
+    return {
+      output: { evolvedCount: 0, ids: [], declinedReason: "invalid_parent_ids", droppedForBadParents },
+      summary: `Produced ${droppedForBadParents} evolved hypotheses, every one citing parent ids absent from this run.`,
+    };
+  }
 
   return {
     output: { evolvedCount: ids.length, ids },

@@ -36,13 +36,32 @@ export const GenerationSchema = z.object({
 
 type _GenerationOutput = z.infer<typeof GenerationSchema>;
 
+/**
+ * A correct completion that could not produce three hypotheses, because the
+ * run's own hypothesis budget did not have room for three.
+ *
+ * The GenerationAgent verifier fails any pass storing fewer than 3, which is
+ * right when the model underdelivered and wrong when the budget was the
+ * constraint. Without a sentinel the two are indistinguishable after the fact
+ * — the same shape of defect RankingAgent and EvolutionAgent already carry
+ * sentinels for.
+ */
+export type GenerationDecline = "budget_exhausted" | "budget_headroom";
+
+/** Below this the schema's own floor cannot be satisfied by a stored result. */
+const MIN_HYPOTHESES_PER_PASS = 3;
+
 export async function runGeneration(
   ctx: AgentInvocation,
-): Promise<AgentExecResult<{ created: number; ids: string[] }>> {
+): Promise<AgentExecResult<{ created: number; ids: string[]; declinedReason?: GenerationDecline }>> {
   const remaining = await remainingHypothesisBudget(ctx.run.id, ctx.run.maxHypotheses);
   if (remaining <= 0) {
+    // Zero room is a correct completion, and it was reported as a bare
+    // `created: 0` — which the verifier reads as "produced only 0 hypotheses;
+    // minimum 3 expected", a deterministic failure on an agent that did
+    // exactly the right thing.
     return {
-      output: { created: 0, ids: [] },
+      output: { created: 0, ids: [], declinedReason: "budget_exhausted" },
       summary: `Hypothesis budget exhausted (${ctx.run.maxHypotheses}).`,
     };
   }
@@ -112,7 +131,16 @@ export async function runGeneration(
     existing.length > 0
       ? `Existing hypotheses to AVOID duplicating:\n${existing.map((e, i) => `  ${i + 1}. ${e.title}`).join("\n")}\n`
       : "",
-    `Produce between 3 and ${Math.min(8, remaining)} new, distinct hypotheses.`,
+    // Clamped, because near the budget edge this read "Produce between 3 and
+    // 1 new, distinct hypotheses" — an instruction with no satisfying answer.
+    // The schema enforces .min(3) regardless, so the model returned 3, the
+    // slice below stored 1, and the verifier failed the pass with "produced
+    // only 1; minimum 3 expected": a budget-respecting pass recorded as a
+    // deterministic failure, after a call that had already been paid for.
+    `Produce between ${Math.min(MIN_HYPOTHESES_PER_PASS, remaining)} and ${Math.min(8, remaining)} new, distinct hypotheses.`,
+    remaining < MIN_HYPOTHESES_PER_PASS
+      ? `Only ${remaining} more hypothes${remaining === 1 ? "is" : "es"} can be stored for this run, so put the strongest first — anything beyond that is discarded.`
+      : "",
     "",
     "Schema:",
     `{
@@ -195,6 +223,21 @@ export async function runGeneration(
       .join("\n"),
     importanceScore: 0.7,
   });
+
+  // Only when the BUDGET is what held the count down. A pass with room for
+  // three that stored fewer than three underdelivered, and must keep failing:
+  // the sentinel says "the run's own ceiling stopped me", never "I could not
+  // manage it".
+  // Only when the BUDGET is what held the count down. A pass with room for
+  // three that stored fewer than three underdelivered, and must keep failing:
+  // the sentinel says "the run's own ceiling stopped me", never "I could not
+  // manage it".
+  if (created.length < MIN_HYPOTHESES_PER_PASS && remaining < MIN_HYPOTHESES_PER_PASS) {
+    return {
+      output: { created: created.length, ids: created, declinedReason: "budget_headroom" },
+      summary: `Generated ${created.length} new hypotheses; only ${remaining} fitted within maxHypotheses=${ctx.run.maxHypotheses}.`,
+    };
+  }
 
   return {
     output: { created: created.length, ids: created },

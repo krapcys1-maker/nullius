@@ -45,7 +45,55 @@ export function toSearchQuery(topic: string): string {
 }
 
 /**
- * Every search query this run has actually been *answered* on, normalized.
+ * Which searches this run has actually been *answered* on, per provider.
+ *
+ * Keyed by provider, and that is the whole point. A flat run-wide set answers
+ * "has anyone been asked this?", but every coverage decision downstream is
+ * per-provider — retrieval is scheduled by providersNeedingRetrieval(), which
+ * names the providers that have not completed. The two disagree in a way that
+ * loops: pubmed answers all 15 plan queries and github returns 401 on all 15,
+ * so the supervisor schedules a pass to cover github, and that pass finds
+ * every query already "executed" — from the *pubmed* rows — issues nothing to
+ * github, records a pass with zero queries, and github is still uncovered next
+ * iteration. Same no-op retrieval loop, reached through the run-wide set.
+ *
+ * Answered by pubmed is not answered by github.
+ */
+export interface ExecutedQueryIndex {
+  /** Normalized queries answered, keyed by the provider that answered them. */
+  byProvider: Map<string, Set<string>>;
+  /**
+   * Union across providers. Only valid for questions that are genuinely not
+   * per-provider — "is there any topic nobody has searched at all?".
+   */
+  anyProvider: Set<string>;
+}
+
+const NO_QUERIES: ReadonlySet<string> = new Set();
+
+/** The queries `provider` has already been answered on. */
+export function executedFor(index: ExecutedQueryIndex, provider: string): ReadonlySet<string> {
+  return index.byProvider.get(provider) ?? NO_QUERIES;
+}
+
+/**
+ * True when at least one of `providers` has not yet been answered on `query`.
+ * With an empty provider list this degrades to the run-wide question, which is
+ * the honest answer when nobody has told us which providers are in play.
+ */
+export function isPendingForAnyProvider(
+  index: ExecutedQueryIndex,
+  providers: readonly string[],
+  query: string,
+): boolean {
+  const norm = normalizeQuery(query);
+  if (providers.length === 0) return !index.anyProvider.has(norm);
+  return providers.some((p) => !executedFor(index, p).has(norm));
+}
+
+/**
+ * Every search query this run has actually been *answered* on, normalized and
+ * indexed by provider.
  *
  * `error: null` is load-bearing. logToolCall deliberately writes a row for
  * failed calls too, with `error` populated — that was the fix for the silent
@@ -57,17 +105,28 @@ export function toSearchQuery(topic: string): string {
  *
  * Issued is not answered. Only rows with no error count.
  */
-export async function getExecutedQueries(runId: string): Promise<Set<string>> {
+export async function getExecutedQueries(runId: string): Promise<ExecutedQueryIndex> {
   const executed = await prisma.toolCall.findMany({
     where: { runId, toolName: { endsWith: ".search" }, error: null },
-    select: { input: true },
+    select: { toolName: true, input: true },
   });
-  return new Set(
-    executed
-      .map((t) => (t.input as { query?: string } | null)?.query)
-      .filter((q): q is string => typeof q === "string")
-      .map(normalizeQuery),
-  );
+
+  const byProvider = new Map<string, Set<string>>();
+  const anyProvider = new Set<string>();
+  for (const t of executed) {
+    const query = (t.input as { query?: string } | null)?.query;
+    if (typeof query !== "string") continue;
+    const norm = normalizeQuery(query);
+    anyProvider.add(norm);
+    // literature.ts calls logToolCall with `${sid}.search`, so the provider is
+    // the part before the dot.
+    const provider = (t.toolName ?? "").split(".")[0];
+    if (!provider) continue;
+    let set = byProvider.get(provider);
+    if (!set) byProvider.set(provider, (set = new Set()));
+    set.add(norm);
+  }
+  return { byProvider, anyProvider };
 }
 
 /**
@@ -139,8 +198,16 @@ export function hasPendingQueries(queries: unknown, executed: Set<string>): bool
  */
 export async function pendingRequestedQueries(
   runId: string,
-): Promise<{ requested: string[]; alreadyRun: Set<string> }> {
-  const [events, alreadyRun] = await Promise.all([
+  /**
+   * The providers this pass may actually query. A request counts as pending
+   * while ANY of them still owes it an answer — without this the set was
+   * run-wide, so a topic pubmed had answered was retired for github too and
+   * the pass scheduled to cover github issued nothing. Omitted means "no
+   * provider list available", which falls back to the run-wide question.
+   */
+  providers: readonly string[] = [],
+): Promise<{ requested: string[]; executed: ExecutedQueryIndex }> {
+  const [events, executed] = await Promise.all([
     prisma.agentEvent.findMany({
       where: { runId, eventType: "recommendation" },
       orderBy: { createdAt: "desc" },
@@ -165,11 +232,12 @@ export async function pendingRequestedQueries(
       if (!isSearchable(q)) continue;
       for (const asQuery of queryFormsFor(q)) {
         const norm = normalizeQuery(asQuery);
-        if (!norm || seen.has(norm) || alreadyRun.has(norm)) continue;
+        if (!norm || seen.has(norm)) continue;
+        if (!isPendingForAnyProvider(executed, providers, asQuery)) continue;
         seen.add(norm);
         out.push(asQuery);
       }
     }
   }
-  return { requested: out, alreadyRun };
+  return { requested: out, executed };
 }

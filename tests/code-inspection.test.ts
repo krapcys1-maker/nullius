@@ -637,3 +637,310 @@ describe("a negative must describe the search that actually happened", () => {
     expect(r.matches.filter((m) => m.file === "src/aaa_notes.py")).toHaveLength(25);
   });
 });
+
+/**
+ * [2026-08-30] Four more, found by auditing the changes above rather than the
+ * code they replaced. Three of them are defects the repairs introduced.
+ */
+describe("corroborating code must be code, and the word must be distinctive", () => {
+  // The corroboration rule is the one door left open to CODE_VERIFIED from a
+  // prose mention, so its two tests — "is this line code" and "is this word
+  // distinctive" — are the only things standing between a docstring and a
+  // verdict. Both were weaker than the tests the rest of the module uses.
+
+  it("does not let a generic word in an import corroborate a docstring claim", async () => {
+    // `distinctiveWords` had its own length>=5 rule, which re-admitted every
+    // word GENERIC_DOMAIN_WORDS bars: memory, graph, knowledge, retrieval,
+    // search, ranking, model, system. So "bitemporal knowledge graph" named in
+    // a docstring was corroborated by `from knowledge_base import KB` — an
+    // import line, in a file that never touches bitemporality.
+    const body = [
+      "from knowledge_base import KB",
+      "",
+      "class Store:",
+      '    """Storage layer.',
+      "",
+      "    Inspired by the bitemporal knowledge graph design of Snodgrass.",
+      '    """',
+      "",
+      "    def get(self, k):",
+      "        return self.kb.get(k)",
+    ].join("\n");
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({ tree: { tree: [{ type: "blob", path: "src/store.py", size: 400 }] }, files: { "src/store.py": body } }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["bitemporal knowledge graph"], terms: [] });
+
+    expect(r.matches.length).toBeGreaterThan(0);
+    expect(r.matches[0].inComment).toBe(true);
+    expect(r.matches[0].corroboratingCode).toBeNull();
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+    expect(r.verdictReason).toContain("repo claim, not code evidence");
+  });
+
+  it("does not let a substring hit corroborate: confusion is not fusion", async () => {
+    // The same defect the whole-token helper exists for, in the one place that
+    // still used `lower.includes(w)`. `self.confusion_matrix` vouched for a
+    // docstring claiming anchor fusion.
+    const body = [
+      "class Ranker:",
+      '    """Ranking stage.',
+      "",
+      "    Uses anchor fusion retrieval over the candidate graph.",
+      '    """',
+      "",
+      "    def rank(self, q):",
+      "        self.confusion_matrix = None",
+      "        return self.index.search(q)",
+    ].join("\n");
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({ tree: { tree: [{ type: "blob", path: "src/rank.py", size: 400 }] }, files: { "src/rank.py": body } }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["anchor fusion retrieval"], terms: [] });
+
+    expect(r.matches[0].corroboratingCode).toBeNull();
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+  });
+
+  it("still corroborates a comment from a real call site — the guard must not swing the other way", async () => {
+    const body = [
+      "class Ranker:",
+      '    """Ranking stage.',
+      "",
+      "    Uses personalized pagerank over the candidate graph.",
+      '    """',
+      "",
+      "    def rank(self, q):",
+      "        return pagerank(self.graph, personalization=q)",
+    ].join("\n");
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({ tree: { tree: [{ type: "blob", path: "src/rank.py", size: 400 }] }, files: { "src/rank.py": body } }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_VERIFIED");
+    expect(r.verdictReason).toContain("backed by code at");
+  });
+});
+
+describe("a block-comment delimiter belongs to a language, and starts a line", () => {
+  it("does not let a Python glob pattern open a comment block that never closes", async () => {
+    // `indexOf("/*")` hits the `/` in front of `*.py`, the rest of the line has
+    // no `*/`, and every line to EOF was marked as prose. A real definition
+    // below it was then recorded inComment: true and the verdict said the
+    // repository only describes itself — a specific false statement about code
+    // that had been read.
+    const body = [
+      "import glob",
+      "",
+      "def collect(root):",
+      '    return glob.glob("**/*.py")',
+      "",
+      "def spreading_activation(graph, seeds):",
+      "    return propagate(graph, seeds)",
+    ].join("\n");
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({ tree: { tree: [{ type: "blob", path: "src/scan.py", size: 400 }] }, files: { "src/scan.py": body } }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["spreading activation"], terms: [] });
+
+    expect(r.matches).toHaveLength(1);
+    expect(r.matches[0].line).toBe(6);
+    expect(r.matches[0].symbol).toBe("spreading_activation");
+    expect(r.matches[0].inComment).toBe(false);
+    expect(r.outcome).toBe("CODE_VERIFIED");
+  });
+
+  it("still tracks a real /* block in a language that has one", async () => {
+    // The negative control for the fix above: gating the delimiter by file type
+    // must not stop JavaScript block comments from being recognised.
+    const body = [
+      "/*",
+      "  Retrieval pipeline.",
+      "  The scoring stage applies personalized pagerank to the candidate graph.",
+      " */",
+      "export function retrieve(q) {",
+      "  return index.search(q);",
+      "}",
+    ].join("\n");
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({ tree: { tree: [{ type: "blob", path: "src/retrieve.js", size: 400 }] }, files: { "src/retrieve.js": body } }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.matches[0].inComment).toBe(true);
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+  });
+});
+
+describe("a scan abandoned part-way must say so", () => {
+  it("records the file whose scan the per-file cap ended, and caveats it", async () => {
+    // The cap stops one file from filling the match list. It also stops reading
+    // that file: a header docstring naming the mechanism 25 times exhausts it
+    // before `class BitemporalStore` further down is ever reached, and the
+    // result was a flat CODE_NOT_VERIFIED with readFailures: [] and
+    // treeTruncated: false — nothing anywhere saying the file was half-read.
+    const body = [
+      '"""Bitemporal store.',
+      ...Array.from({ length: 30 }, (_, i) => `Uses a bitemporal store, see note ${i}.`),
+      '"""',
+      ...Array.from({ length: 50 }, () => "x = 1"),
+      // Below the cap, so never reached. Deliberately a DIFFERENT phrase from
+      // the one filling the docstring: this line would be a code-grade match
+      // for "valid time range" on its own, and it is invisible for one reason
+      // only — the scan of this file stopped 60 lines above it.
+      "def valid_time_range(self, t):",
+      "    return t",
+    ].join("\n");
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({ tree: { tree: [{ type: "blob", path: "src/store.py", size: 4000 }] }, files: { "src/store.py": body } }),
+    );
+
+    const r = await inspectRepository("owner/repo", {
+      phrases: ["bitemporal store", "valid time range"],
+      terms: [],
+    });
+
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+    // Neither of the two existing caveats fires here, so the summary said the
+    // search was complete.
+    expect(r.readFailures).toEqual([]);
+    expect(r.treeTruncated).toBe(false);
+    expect(r.matchesTruncatedIn).toEqual(["src/store.py"]);
+    // The match that was never made, because the scan ended above it.
+    expect(r.matches.some((m) => m.matchedTerm === "valid time range")).toBe(false);
+    const summary = describeInspection(r);
+    expect(summary).toMatch(/match cap/);
+    expect(summary).toMatch(/never examined/);
+  });
+
+  it("leaves matchesTruncatedIn empty when every file was scanned to the end", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/a.py", size: 200 }] },
+        files: { "src/a.py": "def f():\n    return personalized_pagerank(g)" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+    expect(r.matchesTruncatedIn).toEqual([]);
+  });
+});
+
+describe("a file too large to open is a hole in the search, not a non-event", () => {
+  it("records a high-scoring file dropped by the size cap, and caveats it", async () => {
+    // The size filter ran BEFORE the sort, so the highest-scoring file in the
+    // repository was discarded without ever competing for a slot — while still
+    // counted in filesEnumerated, absent from readFailures, and producing no
+    // caveat. In a large repository the implementation is often in the largest
+    // file.
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: {
+          tree: [
+            { type: "blob", path: "src/bitemporal_store.py", size: 260_000 },
+            { type: "blob", path: "src/util.py", size: 500 },
+          ],
+        },
+        files: { "src/util.py": "def helper():\n    return 1" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["bitemporal store"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+    expect(r.filesExamined).toEqual(["src/util.py"]);
+    // It was counted in the denominator, so it has to be accounted for.
+    expect(r.filesEnumerated).toBe(2);
+    expect(r.oversizeSkipped.join(" ")).toContain("src/bitemporal_store.py");
+    expect(describeInspection(r)).toMatch(/size cap/);
+  });
+
+  it("does not caveat an oversized file nothing would have opened anyway", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: {
+          tree: [
+            { type: "blob", path: "vendor/blob.py", size: 300_000 },
+            { type: "blob", path: "util.py", size: 500 },
+          ],
+        },
+        files: { "util.py": "def helper():\n    return 1" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["bitemporal store"], terms: [] });
+    expect(r.oversizeSkipped).toEqual([]);
+    expect(describeInspection(r)).not.toMatch(/size cap/);
+  });
+});
+
+describe("BENCHMARK_FOUND must cost more than having a package.json", () => {
+  it("does not grant BENCHMARK_FOUND to an ordinary TypeScript repository", async () => {
+    // CONFIG_HINTS held ".json", EVALUATION_HINTS held "main.", RESULT_HINTS
+    // held "log" — so package.json, src/main.ts and src/logger.ts satisfied all
+    // three categories, and the top of the artifact ladder was free. "log"
+    // matching "logger.ts" is the same substring-not-token defect as "fusion"
+    // matching "confusion".
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: {
+          tree: [
+            { type: "blob", path: "package.json", size: 300 },
+            { type: "blob", path: "src/main.ts", size: 300 },
+            { type: "blob", path: "src/logger.ts", size: 300 },
+            { type: "blob", path: "src/rank.ts", size: 300 },
+          ],
+        },
+        files: {
+          "src/main.ts": "export function main() { return 0; }",
+          "src/logger.ts": "export const log = console.log;",
+          "src/rank.ts": "export function rank(g) {\n  return personalizedPageRank(g);\n}",
+        },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_VERIFIED");
+    expect(r.artifacts.config).toEqual([]);
+    expect(r.artifacts.evaluation).toEqual([]);
+    expect(r.artifacts.results).toEqual([]);
+    expect(r.depth).toBe("CODE_INSPECTED");
+  });
+
+  it("still grants it for real evaluation and result artifacts", async () => {
+    // The other half: dropping the bare entries must not make BENCHMARK_FOUND
+    // unreachable. configs/default.yaml, eval/run_benchmark.py and
+    // results/scores.csv are the shape this depth was written for.
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: TREE_WITH_SOURCE,
+        files: { "src/retrieval/graph.py": "def f():\n    return personalized_pagerank(graph)" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.artifacts.config).toContain("configs/default.yaml");
+    expect(r.artifacts.evaluation).toContain("eval/run_benchmark.py");
+    expect(r.artifacts.results).toContain("results/scores.csv");
+    expect(r.depth).toBe("BENCHMARK_FOUND");
+  });
+});

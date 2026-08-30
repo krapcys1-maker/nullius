@@ -1,4 +1,4 @@
-import { fetchWithRetry } from "./http";
+import { fetchWithRetry, httpErrorStatus } from "./http";
 import type { NormalizedDocument, SourceHealth, SourceSearchInput, SourceSearchResult } from "./types";
 
 /**
@@ -47,13 +47,17 @@ export async function alphafoldSearch(input: SourceSearchInput): Promise<SourceS
         `(limit ${maxAccessions}). Not looked up: ${accessions.slice(maxAccessions).join(", ")}`,
     });
   }
+  /**
+   * Accessions AlphaFold answered about with a 404: it holds no predicted
+   * structure for them. Kept separate from `failures` on purpose — see below.
+   */
+  const notFound: string[] = [];
   for (const acc of looked) {
     try {
       const res = await fetchWithRetry(`${BASE}/${acc}`, { method: "GET" }, { acceptHeader: "application/json" });
-      if (!res.ok) {
-        failures.push({ source: `alphafold.${acc}`, message: `HTTP ${res.status}` });
-        continue;
-      }
+      // No `if (!res.ok)` branch: expectOk defaults to true, so any non-2xx has
+      // already thrown and is classified in the catch below. The branch had
+      // been unreachable since that default landed.
       const json = (await res.json()) as any;
       const entry = Array.isArray(json) ? json[0] : json;
       if (!entry) continue;
@@ -74,13 +78,27 @@ export async function alphafoldSearch(input: SourceSearchInput): Promise<SourceS
         raw: entry,
       });
     } catch (err) {
+      // A 404 for a well-formed accession is a definitive answer — AlphaFold
+      // has no predicted structure for that protein — not a provider failure.
+      //
+      // expectOk now throws on every non-2xx, so this arrived in `failures`,
+      // and literature.ts marks a provider failed (and reschedules it) if it
+      // produces even one failure entry. One protein without a model therefore
+      // took the whole AlphaFold provider down for the run and had it retried
+      // — the same conflation of "we could not look" with "we looked and there
+      // is nothing" that the no-accession branch above exists to prevent,
+      // running the other way.
+      if (httpErrorStatus(err) === 404) {
+        notFound.push(acc);
+        continue;
+      }
       failures.push({
         source: `alphafold.${acc}`,
         message: err instanceof Error ? err.message : String(err),
       });
     }
   }
-  return { documents, failures };
+  return { documents, failures, ...(notFound.length > 0 ? { notFound } : {}) };
 }
 
 export async function alphafoldHealth(): Promise<SourceHealth> {

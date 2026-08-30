@@ -1,3 +1,4 @@
+import type { SourceType } from "@prisma/client";
 import { prisma } from "@/lib/db/prisma";
 
 export interface VerifyResult {
@@ -40,18 +41,16 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: 
   },
 
   LiteratureRetrievalAgent: async (runId, taskId) => {
-    const sources = await prisma.sourceDocument.count({
-      // Must include every literature-retrieval provider. Omitting "github"
-      // made github documents invisible to this predicate, so a run whose only
-      // enabled provider was github could retrieve and store real documents and
-      // still fail its own verifier with "No source documents retrieved".
-      where: { runId, sourceType: { in: ["pubmed", "openalex", "crossref", "github"] } },
-    });
+    // Must include every literature-retrieval provider. Omitting "github"
+    // made github documents invisible to this predicate, so a run whose only
+    // enabled provider was github could retrieve and store real documents and
+    // still fail its own verifier with "No source documents retrieved".
+    const LIT_TYPES: SourceType[] = ["pubmed", "openalex", "crossref", "github"];
     const toolFailures = await prisma.toolCall.count({
       where: { runId, taskId, error: { not: null } },
     });
     const toolCalls = await prisma.toolCall.count({ where: { runId, taskId } });
-    if (sources === 0 && toolCalls === toolFailures && toolCalls > 0) {
+    if (toolCalls > 0 && toolCalls === toolFailures) {
       // A pass where EVERY provider call failed is not a successful pass.
       //
       // This used to return passed:true, on the reasoning that the failures
@@ -66,12 +65,34 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: 
       // Failing here is what the circuit breaker exists for: three of these in
       // a row is a provider that is not coming back, and the run should stop
       // and say so rather than report on an empty corpus.
-      return {
-        passed: false,
-        reason: `All ${toolCalls} source call(s) failed; no documents were retrieved.`,
-        details: { toolCalls, toolFailures },
-      };
+      //
+      // The document count guarding this branch is scoped to THIS task, the
+      // way every other verifier in this file scopes with
+      // `createdAt: { gte: await taskStartTime(taskId) }`. Counting run-wide
+      // made the branch unreachable after the very first successful pass: once
+      // a run had stored anything at all, a later pass whose 39 calls every
+      // one returned HTTP 401 read `sources = 12` from documents a DIFFERENT
+      // task had stored, skipped this branch, and verified as successful — so
+      // the outage stayed invisible to the breaker exactly when it mattered.
+      const storedByThisPass = await prisma.sourceDocument.count({
+        where: { runId, sourceType: { in: LIT_TYPES }, createdAt: { gte: await taskStartTime(taskId) } },
+      });
+      if (storedByThisPass === 0) {
+        return {
+          passed: false,
+          reason: `All ${toolCalls} source call(s) failed; no documents were retrieved.`,
+          details: { toolCalls, toolFailures },
+        };
+      }
     }
+    // Deliberately run-wide, unlike the branch above. This one asks "did this
+    // run ever retrieve anything?", because a pass that issues no calls at all
+    // is a legitimate completion — the source budget is already met, or every
+    // enabled provider was covered by an earlier pass — and scoping it to the
+    // task would fail those correct no-op passes.
+    const sources = await prisma.sourceDocument.count({
+      where: { runId, sourceType: { in: LIT_TYPES } },
+    });
     if (sources === 0 && toolCalls === 0) {
       return { passed: false, reason: "No source documents retrieved and no tool calls recorded." };
     }
@@ -89,11 +110,23 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: 
     return { passed: true, reason: "ok", details: { docCount: docs } };
   },
 
-  GenerationAgent: async (runId, taskId) => {
+  GenerationAgent: async (runId, taskId, result) => {
     const created = await prisma.hypothesis.count({
       where: { runId, createdAt: { gte: await taskStartTime(taskId) } },
     });
     if (created < 3) {
+      // Same rule as RankingAgent and EvolutionAgent below: only the exact
+      // sentinel counts, never a bare shortfall. runGeneration sets one only
+      // when the run's own maxHypotheses left room for fewer than three — the
+      // prompt then asks for what fits, and storing what fits is the correct
+      // outcome. Before this, that pass was failed with "produced only 1;
+      // minimum 3 expected" after a paid call, and three of them in a row (the
+      // budget does not change between retries, so the fingerprint is
+      // identical) opened the circuit.
+      const declined = (result?.output as { declinedReason?: string } | undefined)?.declinedReason;
+      if (declined === "budget_exhausted" || declined === "budget_headroom") {
+        return { passed: true, reason: `Generation declined: ${declined}.`, details: { declined, created } };
+      }
       return { passed: false, reason: `Generation produced only ${created} hypotheses; minimum 3 expected.` };
     }
     return { passed: true, reason: "ok", details: { count: created } };

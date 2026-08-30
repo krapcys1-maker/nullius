@@ -106,6 +106,20 @@ export async function createRun(input: CreateRunInput) {
     // indistinguishable from a live one in the UI, for as long as anyone cared
     // to wait. Record what actually happened and fail the request.
     logger.error({ err, runId: run.id }, "failed to enqueue run");
+    // A rejected promise is not proof the Redis write never landed. `queue.add`
+    // can time out, or the socket can drop, after the command reached Redis —
+    // in which case a real job exists. harness.ts's start-of-session guard
+    // honours only `cancelled`, `completed` and `paused`; `failed` is not in
+    // that list, so the worker would claim that job and execute a full paid run
+    // for a request this function answered with 503. Removing the job is what
+    // makes the 503 true. removeRunFromQueue swallows a locked/errored
+    // *removal*, but its getJob can still throw, so it gets its own guard: the
+    // enqueue failure is the error worth reporting.
+    try {
+      await removeRunFromQueue(run.id);
+    } catch (removeErr) {
+      logger.error({ err: removeErr, runId: run.id }, "could not remove the job of a run whose enqueue failed");
+    }
     await prisma.researchRun.update({
       where: { id: run.id },
       data: {
@@ -192,31 +206,38 @@ export async function pauseRun(runId: string, userId: string) {
   if (!["queued", "running"].includes(run.status)) {
     throw new HttpError(409, `cannot_pause_status:${run.status}`);
   }
+  // Status first, queue second.
+  //
+  // The old order removed the job and *then* wrote `paused`. Between the two,
+  // a failed or lost update left the job gone and the row still `queued`:
+  // nothing would ever start that run, and findStaleSessions cannot see it
+  // either — it only reconciles runs whose status is `running` and that own an
+  // active session. The run was simply lost, with a 500 as the only trace.
+  //
+  // Writing the status first inverts the risk: if the update fails nothing has
+  // been removed and the run is exactly as it was, and harness.ts:133 now
+  // returns without starting a session whose run reads `paused`, so a job left
+  // behind in the queue is no longer a run that executes.
+  await prisma.researchRun.update({ where: { id: runId }, data: { status: "paused" } });
   if (run.status === "queued") {
-    // Writing `paused` is enough for a *running* run — the supervisor loop
-    // re-reads the run row every iteration and yields on `paused` — but it is
-    // not enough for a queued one, and this returned 200 as though it were:
-    //
-    //  - not yet claimed: the job is still in the queue, and the worker's
-    //    start-of-session terminal check knows only `cancelled` and
-    //    `completed`, so it picks the job up and runs the paused run anyway;
-    //  - already claimed: runSession has read the run row and is about to
-    //    write `running` over our `paused`, erasing the pause completely.
-    //
-    // Removing the job closes the first case. BullMQ refuses to remove a job a
-    // worker currently holds, which is how we detect the second — and a pause
-    // we cannot honour has to be refused, not reported as done.
+    // The removal is now belt-and-braces rather than the mechanism — but its
+    // *refusal* still carries information nothing else does. BullMQ refuses to
+    // remove a job a worker currently holds, and a worker that holds this job
+    // may already have read the run row (harness.ts:121) before we wrote
+    // `paused` and be about to write `running` over it (harness.ts:139). That
+    // pause would vanish, so it has to be refused rather than reported as done.
     const removal = await removeRunFromQueue(runId);
-    if (removal.outcome === "locked") {
-      throw new HttpError(409, "cannot_pause_claimed_run");
-    }
-    if (removal.outcome === "error") {
+    if (removal.outcome === "locked" || removal.outcome === "error") {
+      // Nothing was removed in either case, so putting the status back restores
+      // the run exactly — job included — instead of leaving a `paused` row the
+      // caller was told was not paused.
+      await prisma.researchRun.update({ where: { id: runId }, data: { status: run.status } });
+      if (removal.outcome === "locked") throw new HttpError(409, "cannot_pause_claimed_run");
       throw new HttpError(503, `cannot_pause_queue_unreachable:${removal.error ?? "unknown"}`);
     }
-    // "absent" is fine: no job means nothing will pick this run up, so the
-    // status write alone genuinely pauses it.
+    // "absent" and "removed" are both fine: no job means nothing will pick this
+    // run up, so the status write alone genuinely pauses it.
   }
-  await prisma.researchRun.update({ where: { id: runId }, data: { status: "paused" } });
   await emitEvent({
     runId,
     agentName: "SupervisorAgent",
@@ -232,7 +253,32 @@ export async function resumeRun(runId: string, userId: string) {
     throw new HttpError(409, `cannot_resume_status:${run.status}`);
   }
   await prisma.researchRun.update({ where: { id: runId }, data: { status: "queued" } });
-  await enqueueRun({ runId, reason: "user_resumed" });
+  try {
+    await enqueueRun({ runId, reason: "user_resumed" });
+  } catch (err) {
+    // enqueueRun now throws — on a missing REDIS_URL, on a rejected
+    // `existing.remove()`, on an unreachable queue. Leaving the row `queued`
+    // after that turns a safely paused run into a permanently queued one: no
+    // job will ever start it, and findStaleSessions cannot reconcile it either
+    // (it requires status `running` plus an active session). In the UI it is
+    // indistinguishable from a run that is about to start, forever.
+    //
+    // Restoring `paused` is enough on its own — no removeRunFromQueue here,
+    // unlike createRun's compensation. If the Redis write did land despite the
+    // rejection, harness.ts:133 returns without starting a session whose run
+    // reads `paused`, so a surviving job is inert. (createRun's row says
+    // `failed`, which that guard does not honour, which is why it must remove.)
+    logger.error({ err, runId }, "failed to enqueue resumed run");
+    await prisma.researchRun.update({ where: { id: runId }, data: { status: "paused" } });
+    await emitEvent({
+      runId,
+      agentName: "SupervisorAgent",
+      eventType: "error",
+      title: "Run could not be resumed",
+      message: `The run stays paused: the worker queue could not be reached: ${String(err)}`,
+    });
+    throw new HttpError(503, "enqueue_failed");
+  }
   await emitEvent({
     runId,
     agentName: "SupervisorAgent",
@@ -313,7 +359,12 @@ export async function duplicateRun(runId: string, userId: string) {
     maxRuntimeMinutes: run.maxRuntimeMinutes,
     maxSources: run.maxSources,
     maxHypotheses: run.maxHypotheses,
-    maxModelCostUsd: run.maxModelCostUsd ?? undefined,
+    // Pass the value through, `null` included. `?? undefined` collapsed
+    // "deliberately uncapped" into "unspecified", and createRun turns
+    // unspecified into DEFAULTS.maxModelCostUsd — so duplicating an uncapped
+    // run silently produced a $2.00-capped one, erasing the exact distinction
+    // createRun's own comment exists to preserve.
+    maxModelCostUsd: run.maxModelCostUsd,
   });
 }
 
@@ -539,9 +590,27 @@ export async function appendRunMessage(runId: string, userId: string, content: s
         payload: { spentUsd, maxModelCostUsd: run.maxModelCostUsd, carriedIterations, maxIterations: run.maxIterations },
       });
     } else {
-      if (session && !["active", "paused"].includes(session.status)) {
+      // Everything below destroys the terminal record BEFORE an enqueue that
+      // can now throw (missing REDIS_URL, a rejected `existing.remove()`, an
+      // unreachable queue). Without compensation the failure left the run in
+      // the worst state this system has: the completion record gone
+      // (completedAt and error nulled, session reopened), status `queued`, and
+      // no job — which nothing starts and findStaleSessions cannot see, since
+      // it only reconciles runs whose status is `running` and that own an
+      // active session. A finished run would simply disappear into limbo
+      // because a chat message arrived while Redis was down.
+      //
+      // Same shape as createRun's compensation: remember what was true, and
+      // put it back if the enqueue does not happen.
+      const priorRun = { status: run.status, completedAt: run.completedAt, error: run.error };
+      const reopenedSession =
+        session && !["active", "paused"].includes(session.status)
+          ? { id: session.id, status: session.status, completedAt: session.completedAt }
+          : null;
+
+      if (reopenedSession) {
         await prisma.agentSession.update({
-          where: { id: session.id },
+          where: { id: reopenedSession.id },
           data: { status: "paused", completedAt: null },
         });
       }
@@ -552,7 +621,28 @@ export async function appendRunMessage(runId: string, userId: string, content: s
         // is no longer happening, and survives into the next completion.
         data: { status: "queued", completedAt: null, error: null },
       });
-      await enqueueRun({ runId, reason: "follow_up_message" });
+      try {
+        await enqueueRun({ runId, reason: "follow_up_message" });
+      } catch (err) {
+        logger.error({ err, runId }, "failed to enqueue run for follow-up message");
+        await prisma.researchRun.update({ where: { id: runId }, data: priorRun });
+        if (reopenedSession) {
+          await prisma.agentSession.update({
+            where: { id: reopenedSession.id },
+            data: { status: reopenedSession.status, completedAt: reopenedSession.completedAt },
+          });
+        }
+        await emitEvent({
+          runId,
+          agentName: "SupervisorAgent",
+          eventType: "error",
+          title: "Follow-up message stored, run could not be resumed",
+          message:
+            `The message was recorded, but the worker queue could not be reached: ${String(err)}. ` +
+            `The run has been left in its previous '${priorRun.status}' state rather than queued with no job.`,
+        });
+        throw new HttpError(503, "enqueue_failed");
+      }
     }
   }
   await publishBestEffort(runId, { type: "user_message", preview: trimmed.slice(0, 80) });

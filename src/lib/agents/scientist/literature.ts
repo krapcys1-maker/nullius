@@ -13,7 +13,12 @@ import type { AgentInvocation, AgentExecResult } from "./context";
 import { isLikelyBiomedical, allocateSourceQuotas } from "./retrieval-policy";
 import { filterByRelevance } from "./relevance-gate";
 import { assessSourceCoverage, type RetrievalPassRecord } from "@/lib/agents/core/source-coverage";
-import { pendingRequestedQueries } from "@/lib/agents/core/requested-queries";
+import {
+  pendingRequestedQueries,
+  executedFor,
+  isPendingForAnyProvider,
+  normalizeQuery,
+} from "@/lib/agents/core/requested-queries";
 import { isProcessWork } from "@/lib/agents/core/mechanism-terms";
 
 interface LitRetrievalOutput {
@@ -90,13 +95,21 @@ export async function runLiteratureRetrieval(ctx: AgentInvocation): Promise<Agen
   const constraints = (ctx.run.constraints as Record<string, unknown> | null) ?? {};
   const retrievalPlan = (constraints?.retrievalPlan ?? null) as { queries?: string[]; sources?: string[] } | null;
 
+  // Hoisted above the query planning below because "already searched" is a
+  // per-provider question, and answering it needs to know which providers are
+  // in play. It depends on nothing but `cfg`.
+  const allEnabled = LIT_SOURCES.filter((sid) => {
+    const sCfg = { ...DEFAULT_SOURCE_CONFIG[sid], ...(cfg?.[sid] ?? {}) };
+    return sCfg.enabled;
+  });
+
   // Follow-up searches requested by earlier agents (Reflection's
   // `retrievalNeeded`, Proximity's underexplored areas) that this run has not
   // executed yet. This is the inquiry loop: an agent says "to judge this I
   // need evidence on X", and X actually gets searched. Previously these
   // topics reached the supervisor as prose and were dropped, so every later
   // pass re-ran the original plan and found nothing new.
-  const { requested: requestedQueries, alreadyRun } = await pendingRequestedQueries(ctx.run.id);
+  const { requested: requestedQueries, executed } = await pendingRequestedQueries(ctx.run.id, allEnabled);
 
   const planQueries: string[] =
     retrievalPlan?.queries && Array.isArray(retrievalPlan.queries) && retrievalPlan.queries.length > 0
@@ -117,7 +130,12 @@ export async function runLiteratureRetrieval(ctx: AgentInvocation): Promise<Agen
   // them costs API calls whose results are then discarded by the dedupe
   // below, and it lets the opening plan crowd the follow-ups out of
   // MAX_QUERIES_PER_PASS. A first pass has an empty log, so nothing is lost.
-  const freshPlanQueries = planQueries.filter((q) => !alreadyRun.has(q.toLowerCase().trim()));
+  //
+  // "Already issued" is per provider. Read run-wide it meant a query pubmed
+  // answered was retired for github too, so the pass the supervisor scheduled
+  // precisely to cover github found nothing left to ask and issued zero calls
+  // — and github stayed uncovered, forever.
+  const freshPlanQueries = planQueries.filter((q) => isPendingForAnyProvider(executed, allEnabled, q));
   // The last gate before anything reaches a search engine, and deliberately a
   // second one: pendingRequestedQueries() already drops process prose on the
   // way in, and run cmtairyfb (V6, 2026-08-27) still executed three of these:
@@ -197,11 +215,6 @@ export async function runLiteratureRetrieval(ctx: AgentInvocation): Promise<Agen
     };
   }
 
-  const allEnabled = LIT_SOURCES.filter((sid) => {
-    const sCfg = { ...DEFAULT_SOURCE_CONFIG[sid], ...(cfg?.[sid] ?? {}) };
-    return sCfg.enabled;
-  });
-
   // Only query providers that still need coverage. A provider that already
   // completed a real pass isn't re-queried (no re-paying for the same corpus),
   // but one that was never run — or that failed — still is. Providers required
@@ -234,6 +247,16 @@ export async function runLiteratureRetrieval(ctx: AgentInvocation): Promise<Agen
     sourceCountByProvider[sid] = 0;
     if (sourceQuota <= 0) continue;
 
+    // What THIS provider still owes an answer on. The pass-level `queries`
+    // list is deliberately unfiltered by execution history: filtering it once,
+    // run-wide, is what let a query pubmed had already answered be struck off
+    // github's list as well, so a pass scheduled to cover github issued zero
+    // calls and the run looped until max_iterations. A failed call is not an
+    // answer (getExecutedQueries excludes rows with an error), so a provider
+    // that 401'd on all 15 plan queries still owes all 15.
+    const answeredHere = executedFor(executed, sid);
+    const providerQueries = queries.filter((q) => !answeredHere.has(normalizeQuery(q)));
+
     // Spread the quota across ALL planned queries instead of letting the first
     // few consume it. Observed 2026-08-25 (run cmt8km141000112fai51s73i9):
     // github had a 15-doc quota and 15 planned queries, but the first three
@@ -244,11 +267,11 @@ export async function runLiteratureRetrieval(ctx: AgentInvocation): Promise<Agen
     // so a document-count cap silently trades away precision for whatever
     // happened to be queried first. For prior-art discovery breadth beats
     // depth: every query deserves at least one shot.
-    const perQueryMax = Math.max(1, Math.ceil(sourceQuota / Math.max(1, queries.length)));
+    const perQueryMax = Math.max(1, Math.ceil(sourceQuota / Math.max(1, providerQueries.length)));
 
     let providerFailure: string | undefined;
     let queriesIssued = 0;
-    for (const q of queries) {
+    for (const q of providerQueries) {
       if (sourceCountByProvider[sid] >= sourceQuota) break;
       queriesIssued++;
       const max = Math.min(sCfg.maxResults ?? 20, perQueryMax, sourceQuota - sourceCountByProvider[sid]);

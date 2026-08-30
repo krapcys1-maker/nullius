@@ -83,6 +83,66 @@ async function collectRecords(): Promise<{ records: MemoryRecordInput[]; runs: n
   return { records: all, runs: runs.length };
 }
 
+export interface ReplayResult {
+  /** How many records the provider accepted — the only ones that can be in the bank. */
+  retained: number;
+  /** Records the write gate deliberately refused. A normal, reportable outcome. */
+  rejected: number;
+  /** Non-gate errors: a write that should have happened and did not. */
+  failures: string[];
+  /**
+   * The dedup keys the bank is required to contain afterwards.
+   *
+   * Derived from what was RETAINED, never from the replay list. Building it
+   * from every replayed record put the write gate's deliberate rejections —
+   * counted and printed as a normal outcome one line below — into the set the
+   * bank must contain. checkBankCoverage then reported each of them missing, so
+   * any rebuild with rejected > 0 exited 1 claiming an incompleteness that could
+   * never clear, and the remedy it printed was "re-run this script", which
+   * begins by deleting the bank. Records that failed for non-gate reasons are
+   * excluded too — they are already reported, by name, as `failures`.
+   */
+  expectedInBank: string[];
+}
+
+/**
+ * Replays a record set through a provider, separating the three outcomes.
+ *
+ * Extracted so the coverage set is derived from what was actually retained, and
+ * so that separation is testable without deleting a bank.
+ */
+export async function replayRecords(
+  provider: { retain: (rec: MemoryRecordInput) => Promise<unknown> },
+  replay: MemoryRecordInput[],
+): Promise<ReplayResult> {
+  const retainedRecords: MemoryRecordInput[] = [];
+  let rejected = 0;
+  const failures: string[] = [];
+  for (const rec of replay) {
+    try {
+      await provider.retain(rec);
+      retainedRecords.push(rec);
+    } catch (err) {
+      if (err instanceof WriteGateError) {
+        rejected++;
+      } else {
+        // Previously `throw err` — a single TimeoutError aborted main(), and
+        // the process exited leaving the bank deleted and half-repopulated
+        // with nothing recording that. Collect and keep going: finishing the
+        // other 240 records and then reporting honestly is strictly better
+        // than stopping at record 12 and reporting nothing.
+        failures.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+  return {
+    retained: retainedRecords.length,
+    rejected,
+    failures,
+    expectedInBank: retainedRecords.map((r) => computeDedupKey(r)),
+  };
+}
+
 async function main() {
   const bankId = process.argv[2];
   const execute = process.argv.includes("--execute");
@@ -148,31 +208,11 @@ async function main() {
     console.log(`note: ${replay.length - records.length} record(s) appeared since the dry-run snapshot; replaying all ${replay.length}.`);
   }
 
-  let retained = 0;
-  let rejected = 0;
-  const failures: string[] = [];
-  for (const rec of replay) {
-    try {
-      await provider.retain(rec);
-      retained++;
-    } catch (err) {
-      if (err instanceof WriteGateError) {
-        rejected++;
-      } else {
-        // Previously `throw err` — a single TimeoutError aborted main(), and
-        // the process exited leaving the bank deleted and half-repopulated
-        // with nothing recording that. Collect and keep going: finishing the
-        // other 240 records and then reporting honestly is strictly better
-        // than stopping at record 12 and reporting nothing.
-        failures.push(err instanceof Error ? err.message : String(err));
-      }
-    }
-  }
+  const { retained, rejected, failures, expectedInBank: expected } = await replayRecords(provider, replay);
   console.log(`written: ${retained}, rejected by write gate: ${rejected}, failed: ${failures.length}, of ${replay.length}`);
 
   // Verify, rather than trusting the counter above. The script has previously
   // reported "written: 245" while writing to the wrong table entirely.
-  const expected = replay.map((r) => computeDedupKey(r));
   const coverage = await checkBankCoverage(bankId, expected);
   console.log(`verified present in bank: ${coverage.present.length}/${expected.length}`);
 
@@ -194,8 +234,15 @@ async function main() {
   await prisma.$disconnect();
 }
 
-main().catch(async (e) => {
-  console.error(e);
-  await prisma.$disconnect();
-  process.exit(1);
-});
+// Only when executed as a script. This module is now imported by tests for
+// replayRecords, and an unconditional main() there deletes a bank — or, with no
+// argv, calls process.exit(1) and takes the test runner down with it. Same
+// guard scripts/cost-guard.ts already uses, for the same reason.
+const entry = (process.argv[1] ?? "").replace(/\\/g, "/");
+if (/\/memory-rebuild\.[cm]?ts$/.test(entry)) {
+  main().catch(async (e) => {
+    console.error(e);
+    await prisma.$disconnect();
+    process.exit(1);
+  });
+}

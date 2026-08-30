@@ -131,7 +131,28 @@ export function filterByRelevance(
   for (const doc of documents) {
     const docTerms = new Set(tokenize(`${doc.title} ${doc.abstract ?? ""}`));
     const matchedTerms = [...docTerms].filter((t) => topicTermSet.has(t));
-    const anchored = !anchors || anchors.size === 0 || [...docTerms].some((t) => anchors.has(t));
+    // The anchor is a TIEBREAK, not a second hard requirement.
+    //
+    // It was an unconditional AND over words extracted from a free-text domain
+    // label, which is not vocabulary anyone chose for this purpose. For
+    // `domain = "AI / machine learning — LLM agent memory"` the anchors come
+    // out as {machine, agent, memory} — so a repository whose README reads
+    // "bitemporal entity graph with valid-time and transaction-time edges" was
+    // rejected no matter how many topic terms it matched, because it never
+    // says the word "memory". That is the run's best evidence discarded for
+    // not repeating the label on the tin.
+    //
+    // The anchor was introduced for the traffic-prediction false positive,
+    // which matched exactly two terms — the bare minimum. That is where the
+    // ambiguity actually lives: two shared words can be coincidence, and the
+    // domain is what separates "turn-level conversation memory" from
+    // "turn-level traffic flow at intersections". Above the minimum the
+    // overlap is doing the work on its own.
+    const anchored =
+      matchedTerms.length > MIN_OVERLAP_TERMS ||
+      !anchors ||
+      anchors.size === 0 ||
+      [...docTerms].some((t) => anchors.has(t));
     if (matchedTerms.length >= MIN_OVERLAP_TERMS && anchored) {
       relevant.push(doc);
     } else {

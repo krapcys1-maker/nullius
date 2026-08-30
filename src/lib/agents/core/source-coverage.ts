@@ -289,7 +289,23 @@ export async function getProviderCoverage(
         // Completion is sticky across passes: once a provider genuinely
         // completed, a later failed pass doesn't un-cover it.
         completed: Boolean(prev?.completed) || Boolean(r.completed),
-        failed: Boolean(r.failed) && !(prev?.completed || r.completed),
+        // Failure is sticky for exactly the same reason, and the asymmetry was
+        // a live defect. `failed` used to be read off the LAST pass alone, so:
+        // pass 1 sends 15 github searches, all HTTP 401, and records
+        // {failed: true, failureReason: "HTTP 401"}; the supervisor schedules
+        // a retry; pass 2 issues zero queries (every query already in the
+        // ToolCall log), observes no failure, and records {failed: false}. The
+        // merge then yielded failed:false with completed:false, so github
+        // landed in missingProviders instead of failedProviders, the verdict
+        // was INCOMPLETE_SOURCE_COVERAGE rather than RETRIEVAL_FAILED, and
+        // gapSummary said "never searched" about a provider searched 15 times.
+        // The 401 vanished from the report too, since failureReason only
+        // prints when `c.failed`.
+        //
+        // A pass that genuinely completed still clears it — that is what the
+        // `!(prev?.completed || r.completed)` guard is for, and it is what
+        // makes "a later successful pass supersedes the earlier failure" hold.
+        failed: (Boolean(prev?.failed) || Boolean(r.failed)) && !(prev?.completed || r.completed),
         failureReason: r.failed ? r.failureReason : prev?.failureReason,
         documentsFound: (prev?.documentsFound ?? 0) + (r.documentsFound ?? 0),
         verifiedArtifacts: (prev?.verifiedArtifacts ?? 0) + (r.verifiedArtifacts ?? 0),
@@ -347,11 +363,33 @@ export async function assessSourceCoverage(run: {
   const requiredClasses = readRequiredEvidenceClasses(run.constraints);
   const coverage = await getProviderCoverage(run.id, requiredClasses, run.sourceConfig);
 
+  // A run that declares no required evidence classes still has to have
+  // searched SOMETHING before its coverage can be called complete.
+  //
+  // `required` derives from readRequiredEvidenceClasses(constraints), which
+  // returns [] when the field is absent — and the field is optional in the API
+  // schema and set nowhere in product code, only in validation scripts. So for
+  // every run created through the UI, requiredEntries was empty, `complete`
+  // was unconditionally true, and gapSummary read "all required sources were
+  // searched" no matter what happened. Every GitHub and PubMed call could
+  // return 401 with zero documents stored and MetaReview would still be told
+  // "Coverage status: COMPLETE"; the verdict override stood down because
+  // coverage.complete, and gateTargetFindings returned its input untouched.
+  // A total retrieval failure became a confident claim that nothing exists.
+  //
+  // Falling back to the enabled providers is the honest reading of "required":
+  // if the run enabled a source, a conclusion drawn without it is a conclusion
+  // about our search, not about the world.
   const requiredEntries = coverage.filter((c) => c.required);
-  const missingProviders = requiredEntries.filter((c) => !c.completed && !c.failed).map((c) => c.provider);
-  const failedProviders = requiredEntries.filter((c) => c.failed).map((c) => c.provider);
+  const scoredEntries = requiredEntries.length > 0 ? requiredEntries : coverage.filter((c) => c.enabled);
 
-  const complete = missingProviders.length === 0 && failedProviders.length === 0;
+  const missingProviders = scoredEntries.filter((c) => !c.completed && !c.failed).map((c) => c.provider);
+  const failedProviders = scoredEntries.filter((c) => c.failed).map((c) => c.provider);
+
+  // An empty scored set means the run enabled no providers at all — which is
+  // never a searched corpus, and must not read as one.
+  const complete =
+    scoredEntries.length > 0 && missingProviders.length === 0 && failedProviders.length === 0;
   const verdict: CoverageVerdict = complete
     ? "COVERAGE_COMPLETE"
     : failedProviders.length > 0 && missingProviders.length === 0

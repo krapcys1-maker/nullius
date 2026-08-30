@@ -10,6 +10,30 @@ import {
 import { repoFullNameOf } from "@/lib/sources/code-inspection";
 
 /**
+ * What an inspection of one repository actually established: how deep it got,
+ * and which terms it matched to get there.
+ *
+ * The terms are not decoration. Keyed by repository alone, a single match
+ * anywhere in a repo promoted EVERY claim citing that repo — see
+ * `promotedDepthFor` below.
+ */
+export interface RepoInspection {
+  depth: ArtifactDepth;
+  /** Terms the inspection matched IN the repository, lowercased. */
+  matchedTerms: string[];
+}
+
+/** Pulls the terms an inspection record reports having matched. */
+function matchedTermsOf(inspection: object): string[] {
+  const { matches } = inspection as { matches?: unknown };
+  if (!Array.isArray(matches)) return [];
+  return matches
+    .map((m) => (m && typeof m === "object" ? (m as { matchedTerm?: unknown }).matchedTerm : undefined))
+    .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+    .map((t) => t.toLowerCase());
+}
+
+/**
  * The deepest inspection each repository received in this run, keyed by
  * "owner/name".
  *
@@ -21,15 +45,17 @@ import { repoFullNameOf } from "@/lib/sources/code-inspection";
  *
  * Deepest wins: several verification passes may inspect the same repository
  * with different vocabularies, and one pass finding the mechanism is not
- * undone by another that did not.
+ * undone by another that did not. Terms accumulate only across inspections
+ * that reached the SAME winning depth — a shallow look's vocabulary must not
+ * be able to authorise a promotion a deeper look earned.
  */
-export async function inspectionDepthByRepo(runId: string): Promise<Map<string, ArtifactDepth>> {
+export async function inspectionDepthByRepo(runId: string): Promise<Map<string, RepoInspection>> {
   const tasks = await prisma.agentTask.findMany({
     where: { runId, agentName: "VerificationAgent" },
     select: { output: true },
   });
 
-  const deepest = new Map<string, ArtifactDepth>();
+  const deepest = new Map<string, RepoInspection>();
   for (const t of tasks) {
     const inspections = (t.output as { codeInspections?: unknown } | null)?.codeInspections;
     if (!Array.isArray(inspections)) continue;
@@ -39,11 +65,57 @@ export async function inspectionDepthByRepo(runId: string): Promise<Map<string, 
       if (typeof repo !== "string" || typeof depth !== "string") continue;
       if (!ARTIFACT_DEPTHS.includes(depth as ArtifactDepth)) continue;
       const d = depth as ArtifactDepth;
+      const terms = matchedTermsOf(i);
       const prev = deepest.get(repo);
-      if (!prev || ARTIFACT_DEPTHS.indexOf(d) > ARTIFACT_DEPTHS.indexOf(prev)) deepest.set(repo, d);
+      if (!prev || ARTIFACT_DEPTHS.indexOf(d) > ARTIFACT_DEPTHS.indexOf(prev.depth)) {
+        deepest.set(repo, { depth: d, matchedTerms: [...new Set(terms)] });
+      } else if (ARTIFACT_DEPTHS.indexOf(d) === ARTIFACT_DEPTHS.indexOf(prev.depth)) {
+        prev.matchedTerms = [...new Set([...prev.matchedTerms, ...terms])];
+      }
     }
   }
   return deepest;
+}
+
+/** Whitespace-and-punctuation-normalised, space-padded, for whole-word tests. */
+function wordSpace(text: string): string {
+  return ` ${text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} `;
+}
+
+/**
+ * The depth that may be used to promote THIS claim — the inspection's depth
+ * when the claim's own text names something the inspection actually matched,
+ * and undefined otherwise.
+ *
+ * Repository-keyed promotion was the EXTERNAL_MEASURED inflation of run
+ * cmtfoj5cy surviving, one class lower, the fix written for it. The depth was
+ * looked up by repository alone, so a single match on "personalized pagerank"
+ * in one file of a repo promoted every claim citing that repo to
+ * CODE_VERIFIED — including "SeCom uses prompt compression to denoise memory
+ * retrieval", which the inspection said nothing about. An inspection is
+ * evidence for the mechanism it found, not for everything else in the same
+ * repository.
+ *
+ * Deliberately strict: no matched terms recorded means no promotion. An
+ * inspection whose provenance was not persisted cannot justify a class, and
+ * "we probably read something relevant" is exactly the reasoning this module
+ * exists to refuse.
+ */
+export function promotedDepthFor(
+  inspection: RepoInspection | undefined,
+  claim: string,
+): ArtifactDepth | undefined {
+  if (!inspection || inspection.matchedTerms.length === 0) return undefined;
+  const hay = wordSpace(claim);
+  const cites = inspection.matchedTerms.some((t) => {
+    const needle = wordSpace(t).trim();
+    if (!needle) return false;
+    // A plural in the claim ("pageranks", "graphs") is the same word; anything
+    // beyond that is stemming, and stemming is how one generic word starts
+    // carrying a verdict.
+    return hay.includes(` ${needle} `) || hay.includes(` ${needle}s `);
+  });
+  return cites ? inspection.depth : undefined;
 }
 
 /**
@@ -170,9 +242,11 @@ export async function buildClaimLedger(runId: string): Promise<ClaimLedger> {
       entry.support.push(ref);
       if (contentRead) entry.anyContentRead = true;
       // A repository this run actually opened and read counts as what was
-      // read, not as what its README asserts about itself.
+      // read, not as what its README asserts about itself — but only for the
+      // claims the reading actually bears on. See promotedDepthFor.
       const repo = r.source.sourceType === "github" ? repoFullNameOf(r.source.url, r.source.title) : null;
-      const cls = maxEvidenceClassForSource(r.source, repo ? depthByRepo.get(repo) : undefined);
+      const inspection = repo ? depthByRepo.get(repo) : undefined;
+      const cls = maxEvidenceClassForSource(r.source, promotedDepthFor(inspection, r.claim));
       if (entry.bestEvidenceClass == null || classRank(cls) < classRank(entry.bestEvidenceClass)) {
         entry.bestEvidenceClass = cls;
       }

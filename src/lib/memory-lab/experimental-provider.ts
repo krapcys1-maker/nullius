@@ -114,11 +114,47 @@ export interface SeedResult {
  * snapshot recorded — the basis of the §4 snapshot-validation proof (A's
  * hash set == B's seeded hash set).
  */
+/**
+ * Memory types whose write gate requires `rejectionReason` and/or
+ * `reopenCondition` — the two canonical fields `MemoryLabSnapshotRecord` does
+ * not have columns for. See the guard in seedExperimentalProviderFromSnapshot.
+ */
+const NEGATIVE_MEMORY_TYPES = new Set(["NEGATIVE_EVIDENCE", "REJECTED_HYPOTHESIS"]);
+
 export async function seedExperimentalProviderFromSnapshot(
   provider: HindsightResearchMemoryProvider,
   snapshotId: string,
 ): Promise<SeedResult> {
   const records = await listSnapshotRecords(snapshotId);
+
+  // A snapshot cannot carry a negative record, so refuse the whole seed rather
+  // than producing a Memory B that is quietly missing them.
+  //
+  // createSnapshot copies 17 canonical fields but not `rejectionReason` or
+  // `reopenCondition` — MemoryLabSnapshotRecord has no columns for them (see
+  // prisma/schema.prisma:754). The write gate requires both on NEGATIVE_EVIDENCE
+  // and REJECTED_HYPOTHESIS, so every negative row reconstructed here is
+  // rejected, and the loop below recorded each one as an ordinary per-record
+  // error among possibly hundreds. Nothing else notices either:
+  // validateSnapshotIntegrity's aggregate hash covers only dedupHash and
+  // contentHash, so it returns ok for a snapshot that cannot reproduce A.
+  //
+  // The result was a Memory B reseeded structurally missing exactly the class
+  // of record that suppresses future work — comparisons against A would then
+  // measure the absence of the negatives, not the experiment. A parity claim
+  // resting on that is worse than no parity claim, so this fails loudly.
+  const negatives = records.filter((r) => NEGATIVE_MEMORY_TYPES.has(r.memoryType));
+  if (negatives.length > 0) {
+    throw new Error(
+      `snapshot "${snapshotId}" contains ${negatives.length} record(s) of type ` +
+        `${[...new Set(negatives.map((r) => r.memoryType))].join("/")}, which cannot be reseeded: ` +
+        `MemoryLabSnapshotRecord has no rejectionReason/reopenCondition columns, and the write gate ` +
+        `requires both. Seeding would produce a Memory B silently missing every negative record. ` +
+        `Add those columns to MemoryLabSnapshotRecord and re-take the snapshot. ` +
+        `Examples: ${negatives.slice(0, 3).map((r) => r.dedupHash).join(", ")}`,
+    );
+  }
+
   const result: SeedResult = { attempted: records.length, retained: 0, deduped: 0, errors: [] };
 
   for (const r of records) {

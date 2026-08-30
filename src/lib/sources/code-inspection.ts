@@ -24,7 +24,7 @@ import type { ArtifactDepth } from "@/lib/agents/core/source-coverage";
 const REPOS_BASE = "https://api.github.com/repos";
 
 /** Bounds against GitHub's rate limit (10 req/min unauthenticated). */
-import { type MechanismVocabulary, isMechanisticPhrase } from "@/lib/agents/core/mechanism-terms";
+import { type MechanismVocabulary, isMechanisticPhrase, isDistinctiveTerm } from "@/lib/agents/core/mechanism-terms";
 
 const MAX_FILES_EXAMINED = 12;
 const MAX_FILE_BYTES = 200_000;
@@ -53,10 +53,42 @@ const SOURCE_EXTENSIONS = [
   ".rb", ".scala", ".kt", ".jl", ".m", ".mm", ".cs", ".swift",
 ];
 
-/** Files that evidence an experiment was actually run, not merely described. */
-const EVALUATION_HINTS = ["eval", "benchmark", "experiment", "test_", "run_", "reproduce", "main."];
-const CONFIG_HINTS = ["config", "conf/", ".yaml", ".yml", ".toml", ".json", "hparam", "settings"];
-const RESULT_HINTS = ["result", "output", "score", "metric", "log", ".csv", ".tsv", "leaderboard"];
+/**
+ * Files that evidence an experiment was actually run, not merely described.
+ *
+ * Matched against the FILE NAME as whole words (see hasArtifactHint), not as
+ * substrings of the whole path, and the bare entries are gone. `depth:
+ * "BENCHMARK_FOUND"` used to be granted to essentially any repository: ".json"
+ * caught package.json, "main." caught src/main.ts, and "log" caught
+ * src/logger.ts — that last one the same substring-not-token defect as
+ * "fusion" matching "confusion". Three ordinary files of a TypeScript project
+ * satisfied all three categories, so the top depth on the artifact ladder cost
+ * nothing to reach and therefore meant nothing.
+ *
+ * Also dropped: "test_" and "run_" (a prefix cannot have a word boundary on
+ * both sides, and a unit test is not evidence an experiment was run), and
+ * "output"/"log", which name directories far more often than result files.
+ */
+const EVALUATION_HINTS = ["eval", "benchmark", "experiment", "reproduce"];
+const CONFIG_HINTS = ["config", "hparam", "hyperparameters", "settings"];
+const RESULT_HINTS = ["result", "score", "metric", "leaderboard"];
+/** Extensions are matched as suffixes; a word-boundary test cannot see ".yaml". */
+const CONFIG_EXTENSIONS = [".yaml", ".yml", ".toml"];
+const RESULT_EXTENSIONS = [".csv", ".tsv"];
+
+/**
+ * Whether a path's file name carries one of these artifact hints.
+ *
+ * The basename, because "results/scores.csv" is a result file while
+ * "results/README.md" is not, and whole-path containment cannot tell them
+ * apart. Whole words (containsWord, which allows one trailing "s"), because
+ * "log" inside "logger.ts" is not a log.
+ */
+function hasArtifactHint(path: string, words: string[], extensions: string[] = []): boolean {
+  const name = path.toLowerCase().split("/").pop() ?? "";
+  if (extensions.some((ext) => name.endsWith(ext))) return true;
+  return words.some((w) => containsWord(name, w));
+}
 
 export type CodeInspectionOutcome =
   /** A concrete file and symbol implementing the mechanism was located and read. */
@@ -99,12 +131,33 @@ export interface CodeMatch {
   corroboratingCode?: { line: number; text: string } | null;
 }
 
-/** Words specific enough that seeing one in code corroborates a prose mention. */
+/**
+ * Connectors that survive `isDistinctiveTerm` — they are neither meta-words nor
+ * generic domain words — but that carry no mechanism on their own.
+ */
+const CORROBORATION_STOPWORDS = new Set(["based", "using", "which", "these", "there", "their"]);
+
+/**
+ * Words specific enough that seeing one in code corroborates a prose mention.
+ *
+ * The bar is `isDistinctiveTerm`, the SAME predicate that decides which single
+ * words may become standalone search terms — not a private length-plus-stoplist
+ * rule. The private rule re-admitted every word GENERIC_DOMAIN_WORDS
+ * deliberately bars: "memory", "graph", "knowledge", "retrieval", "search",
+ * "ranking", "model", "system". So a docstring saying "inspired by a bitemporal
+ * knowledge graph" was corroborated by `from knowledge_base import KB`, and the
+ * HippoRAG prose-only overclaim this module says it fixed came back through a
+ * new door — one generic import line granting CODE_VERIFIED.
+ *
+ * The stoplist stays on top of it: "based" and "using" are distinctive by the
+ * shared predicate (not meta, not generic, five letters) and still corroborate
+ * nothing.
+ */
 function distinctiveWords(term: string): string[] {
   return term
     .toLowerCase()
     .split(/[^a-z0-9]+/)
-    .filter((w) => w.length >= 5 && !["based", "using", "which", "these", "there", "their"].includes(w));
+    .filter((w) => isDistinctiveTerm(w) && !CORROBORATION_STOPWORDS.has(w));
 }
 
 /**
@@ -124,7 +177,13 @@ function findCorroboratingCode(lines: string[], term: string, skipIndex: number,
     // vouching for itself.
     if (looksLikeComment(line) || inBlock[i]) continue;
     const lower = line.toLowerCase();
-    if (words.some((w) => lower.includes(w))) return { line: i + 1, text: line.slice(0, 200) };
+    // containsTerm, not includes(). The whole-token helper exists in this file
+    // precisely because "fusion" matched "confusion"; corroboration was the one
+    // place that still used raw substring containment, so `self.confusion_matrix`
+    // vouched for a docstring claiming anchor fusion, and "knowledge" was
+    // satisfied by `acknowledged`. Both leaks pointed the same way: toward
+    // granting CODE_VERIFIED.
+    if (words.some((w) => containsTerm(lower, w))) return { line: i + 1, text: line.slice(0, 200) };
   }
   return null;
 }
@@ -169,6 +228,30 @@ export interface CodeInspectionResult {
    * anywhere recording that most of the reads never happened.
    */
   readFailures: string[];
+  /**
+   * Files whose scan stopped at MAX_MATCHES_PER_FILE, so the rest of the file
+   * was never examined.
+   *
+   * The cap protects the match list; it also silently abandons a file part-way
+   * through and left no trace of having done so. A 1200-line module whose
+   * header docstring names the mechanism 25 times exhausted the cap inside the
+   * docstring, so `class BitemporalStore` at line 700 was never reached — and
+   * the result was a flat CODE_NOT_VERIFIED with `readFailures: []` and
+   * `treeTruncated: false`, i.e. a negative that claimed to have read a file it
+   * had only read the top of.
+   */
+  matchesTruncatedIn: string[];
+  /**
+   * Files that ranked above zero but were never opened because of
+   * MAX_FILE_BYTES.
+   *
+   * The size filter used to run BEFORE the sort, so a 260 KB file that would
+   * have ranked FIRST was dropped without ever competing — while still being
+   * counted in `filesEnumerated`, never appearing in `readFailures`, and
+   * producing no caveat. The most likely place for a large repository's
+   * implementation to live is its largest file.
+   */
+  oversizeSkipped: string[];
   matches: CodeMatch[];
   /** Artifacts that raise the ceiling from CODE_VERIFIED to REPO_ARTIFACT_VERIFIED. */
   artifacts: { config: string[]; evaluation: string[]; results: string[] };
@@ -197,10 +280,12 @@ async function ghJson<T>(url: string): Promise<{ ok: true; data: T } | { ok: fal
       acceptHeader: "application/vnd.github+json",
       maxAttempts: 2,
     });
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      return { ok: false, error: `HTTP ${res.status}: ${body.slice(0, 160)}` };
-    }
+    // No `if (!res.ok)` branch: fetchWithRetry's expectOk defaults to true and
+    // throws on any non-2xx, so a local status check here has been unreachable
+    // since that default landed. It stayed in the file long enough to read as
+    // if status were still handled locally, which is the only thing it did. The
+    // catch below turns the same status into the same error string ("HTTP 403
+    // from <url>: …"), which is what readFailures and failureReason carry.
     return { ok: true, data: (await res.json()) as T };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -273,6 +358,42 @@ function looksLikeComment(line: string): boolean {
   );
 }
 
+type BlockDelimiter = '"""' | "'''" | "/*" | "<!--";
+
+function closerFor(d: BlockDelimiter): string {
+  return d === "/*" ? "*/" : d === "<!--" ? "-->" : d;
+}
+
+/** Languages whose block comments are `/* … *​/`. */
+const C_STYLE_BLOCK_EXTENSIONS = [
+  ".ts", ".tsx", ".js", ".jsx", ".java", ".go", ".rs", ".cpp", ".cc", ".c",
+  ".h", ".hpp", ".scala", ".kt", ".cs", ".swift", ".m", ".mm", ".vue", ".svelte",
+];
+/** Languages with triple-quoted docstrings. */
+const DOCSTRING_EXTENSIONS = [".py", ".jl"];
+/** Markup where `<!-- … -->` is the comment form. */
+const SGML_COMMENT_EXTENSIONS = [".html", ".htm", ".xml", ".vue", ".svelte", ".md"];
+
+/**
+ * The block-comment openers a file's language actually has.
+ *
+ * Scanning for all four everywhere is what let a Python glob pattern open a
+ * `/*` block that never closed. Python has no `/* … *​/`; JavaScript has no
+ * `"""`. Anything not recognised gets no block delimiters, which costs at most
+ * some prose being read as code — and that direction is caught downstream by
+ * looksLikeComment plus the corroboration rule, whereas the reverse produced a
+ * false claim about a line we had read.
+ */
+function blockDelimitersFor(path: string): BlockDelimiter[] {
+  const lower = path.toLowerCase();
+  const has = (exts: string[]) => exts.some((e) => lower.endsWith(e));
+  const out: BlockDelimiter[] = [];
+  if (has(DOCSTRING_EXTENSIONS)) out.push('"""', "'''");
+  if (has(C_STYLE_BLOCK_EXTENSIONS)) out.push("/*");
+  if (has(SGML_COMMENT_EXTENSIONS)) out.push("<!--");
+  return out;
+}
+
 /**
  * Marks every line that sits inside a block comment or docstring.
  *
@@ -294,27 +415,46 @@ function looksLikeComment(line: string): boolean {
  * Returns a parallel array so callers can ask about a line by index without
  * re-scanning. Deliberately simple: it tracks the delimiter that opened the
  * block and ignores anything inside string literals, which is wrong in
- * principle and harmless here — the cost of a false "this is a comment" is
+ * principle and mostly harmless — the cost of a false "this is a comment" is
  * refusing to grant CODE_VERIFIED, and refusing is the safe direction.
+ *
+ * "Mostly", because one shape of that error is not merely conservative. A
+ * Python file containing
+ *
+ *     return glob.glob("**​/*.py")
+ *
+ * has `indexOf("/*")` hit the `/` in front of `*.py`; the rest of the line
+ * holds no `*​/`, so the block opened and never closed and EVERY remaining line
+ * of the file was marked as prose. A real definition — `def
+ * spreading_activation(...)` at line 900 — was then recorded `inComment: true`
+ * and the verdict read "the repository only describes itself": a specific,
+ * checkable, false statement about code we had in fact read. Hence
+ * `blockDelimitersFor` (a language that has no `/*` cannot open one) and the
+ * start-of-line requirement below.
  */
-function markBlockComments(lines: string[]): boolean[] {
+function markBlockComments(lines: string[], path: string): boolean[] {
   const inBlock = new Array<boolean>(lines.length).fill(false);
-  let open: '"""' | "'''" | "/*" | "<!--" | null = null;
+  const delimiters = blockDelimitersFor(path);
+  let open: BlockDelimiter | null = null;
 
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
 
     if (open) {
       inBlock[i] = true;
-      const closer = open === "/*" ? "*/" : open === "<!--" ? "-->" : open;
+      const closer = closerFor(open);
       if (t.includes(closer)) open = null;
       continue;
     }
 
-    for (const d of ['"""', "'''", "/*", "<!--"] as const) {
-      const at = t.indexOf(d);
+    for (const d of delimiters) {
+      // `/*` and `<!--` must START the trimmed line. Anywhere-in-line was the
+      // glob bug above. A docstring delimiter is still matched anywhere,
+      // because `doc = """` genuinely opens a multi-line string whose body is
+      // prose, and missing that one grants CODE_VERIFIED off a string literal.
+      const at = d === '"""' || d === "'''" ? t.indexOf(d) : t.startsWith(d) ? 0 : -1;
       if (at === -1) continue;
-      const closer = d === "/*" ? "*/" : d === "<!--" ? "-->" : d;
+      const closer = closerFor(d);
       // A block that opens and closes on the same line is already handled by
       // looksLikeComment; only an unterminated opener starts a block.
       if (!t.slice(at + d.length).includes(closer)) {
@@ -366,6 +506,8 @@ export async function inspectRepository(
     treeTruncated: false,
     filesExamined: [],
     readFailures: [],
+    matchesTruncatedIn: [],
+    oversizeSkipped: [],
     matches: [],
     artifacts: { config: [], evaluation: [], results: [] },
     depth: "REPO_FOUND",
@@ -393,23 +535,35 @@ export async function inspectRepository(
   const sourceFiles = all.filter((e) => SOURCE_EXTENSIONS.some((ext) => e.path!.toLowerCase().endsWith(ext)));
 
   const artifacts = {
-    config: all.filter((e) => CONFIG_HINTS.some((h) => e.path!.toLowerCase().includes(h))).map((e) => e.path!).slice(0, 10),
-    evaluation: all.filter((e) => EVALUATION_HINTS.some((h) => e.path!.toLowerCase().includes(h))).map((e) => e.path!).slice(0, 10),
-    results: all.filter((e) => RESULT_HINTS.some((h) => e.path!.toLowerCase().includes(h))).map((e) => e.path!).slice(0, 10),
+    config: all.filter((e) => hasArtifactHint(e.path!, CONFIG_HINTS, CONFIG_EXTENSIONS)).map((e) => e.path!).slice(0, 10),
+    evaluation: all.filter((e) => hasArtifactHint(e.path!, EVALUATION_HINTS)).map((e) => e.path!).slice(0, 10),
+    results: all.filter((e) => hasArtifactHint(e.path!, RESULT_HINTS, RESULT_EXTENSIONS)).map((e) => e.path!).slice(0, 10),
   };
 
   // Open the files most likely to hold the mechanism first; a bounded budget
   // means ordering decides what we actually get to see.
-  const ranked = sourceFiles
+  //
+  // Rank FIRST, then drop the oversized ones. The other order threw away a
+  // 260 KB file before it could compete for a slot, so nothing downstream could
+  // tell that the highest-scoring file in the repository had never been opened.
+  const rankedAll = sourceFiles
     .map((e) => ({ path: e.path!, size: e.size ?? 0, score: scoreFilePath(e.path!, searchedTerms) }))
-    .filter((f) => f.size <= MAX_FILE_BYTES)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, MAX_FILES_EXAMINED);
+    .sort((a, b) => b.score - a.score);
+  // Only files that actually scored: a 300 KB vendored blob nobody would have
+  // opened anyway is not a hole in the search, and listing it as one would make
+  // the caveat meaningless by making it universal.
+  const oversizeSkipped = rankedAll
+    .filter((f) => f.size > MAX_FILE_BYTES && f.score > 0)
+    .slice(0, 10)
+    .map((f) => `${f.path} (${Math.round(f.size / 1024)} KB > ${Math.round(MAX_FILE_BYTES / 1024)} KB cap, score ${f.score})`);
+  const ranked = rankedAll.filter((f) => f.size <= MAX_FILE_BYTES).slice(0, MAX_FILES_EXAMINED);
 
   const matches: CodeMatch[] = [];
   const examined: string[] = [];
   // Every failed read, not just the first: see CodeInspectionResult.readFailures.
   const readFailures: string[] = [];
+  // Files abandoned part-way by the per-file cap: see matchesTruncatedIn.
+  const matchesTruncatedIn: string[] = [];
 
   for (const f of ranked) {
     const file = await ghJson<{ content?: string; encoding?: string }>(
@@ -432,7 +586,8 @@ export async function inspectRepository(
     const lines = text.split(/\r?\n/);
     // Computed once per file: which lines sit inside a docstring or block
     // comment. looksLikeComment() alone sees only the opening delimiter.
-    const inBlock = markBlockComments(lines);
+    // Path-aware: which delimiters exist depends on the language.
+    const inBlock = markBlockComments(lines, f.path);
 
     let matchesInFile = 0;
     for (let i = 0; i < lines.length; i++) {
@@ -459,8 +614,13 @@ export async function inspectRepository(
         break;
       }
       // Per file, so a chatty README-ish module stops filling the match list
-      // without also ending the scan of every file ranked below it.
-      if (matchesInFile >= MAX_MATCHES_PER_FILE) break;
+      // without also ending the scan of every file ranked below it. Recorded,
+      // because the lines below this point were not searched and a negative
+      // that does not say so describes a scan that did not happen.
+      if (matchesInFile >= MAX_MATCHES_PER_FILE) {
+        matchesTruncatedIn.push(f.path);
+        break;
+      }
     }
   }
 
@@ -474,6 +634,7 @@ export async function inspectRepository(
       filesEnumerated: sourceFiles.length,
       treeTruncated,
       readFailures,
+      oversizeSkipped,
       artifacts,
       failureReason: readFailures[0] ?? "no readable source files could be fetched",
     };
@@ -571,6 +732,8 @@ export async function inspectRepository(
     treeTruncated,
     filesExamined: examined,
     readFailures,
+    matchesTruncatedIn,
+    oversizeSkipped,
     matches,
     artifacts,
     depth: verified ? (hasEvalArtifacts ? "BENCHMARK_FOUND" : "CODE_INSPECTED") : "README_READ",
@@ -612,6 +775,22 @@ export function describeInspection(r: CodeInspectionResult): string {
       const attempted = r.filesExamined.length + r.readFailures.length;
       caveats.push(
         `${r.readFailures.length} of ${attempted} file read(s) failed (first: ${r.readFailures[0]}), so fewer files were actually searched than were selected`,
+      );
+    }
+    // Two more ways this negative can be narrower than "searched N/M files"
+    // sounds: a file we stopped scanning part-way, and a file we never opened
+    // because of its size. Both were invisible — the first left no field at
+    // all, the second was filtered out before it could even be ranked.
+    const truncated = r.matchesTruncatedIn ?? [];
+    if (truncated.length > 0) {
+      caveats.push(
+        `the per-file match cap stopped the scan part-way through ${truncated.length} file(s) (${truncated.slice(0, 3).join(", ")}), so lines below that point were never examined`,
+      );
+    }
+    const oversize = r.oversizeSkipped ?? [];
+    if (oversize.length > 0) {
+      caveats.push(
+        `${oversize.length} relevant-looking file(s) were never opened because they exceed the size cap (${oversize.slice(0, 3).join("; ")})`,
       );
     }
     const caveat = caveats.length > 0 ? ` Caveat: ${caveats.join("; ")}.` : "";

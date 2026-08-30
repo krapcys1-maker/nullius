@@ -31,8 +31,11 @@ import { prisma } from "@/lib/db/prisma";
 import {
   appendRunMessage,
   createRun,
+  duplicateRun,
   interruptRun,
   pauseRun,
+  resumeRun,
+  DEFAULTS,
 } from "@/lib/runs/service";
 import { subscribeControl, _resetLocalControlBus } from "@/lib/realtime/control";
 import { HttpError } from "@/lib/auth/errors";
@@ -267,5 +270,129 @@ describe("[5] createRun does not return a queued run it failed to queue", () => 
     // session, so a `queued` row with no job is invisible forever.
     expect(run.status).toBe("failed");
     expect(run.error).toContain("enqueue_failed");
+  });
+
+  it("removes the job it may have created, so a `failed` row cannot be executed anyway", async () => {
+    // A rejected promise is not proof the Redis write never landed: queue.add
+    // can time out after the command arrived. harness.ts's start-of-session
+    // guard honours cancelled/completed/paused and NOT `failed`, so a surviving
+    // job is claimed and a full paid run executes for a request the API
+    // answered 503. Marking the row failed without removing the job is
+    // therefore the most expensive possible way to report an error.
+    enqueueRunMock.mockRejectedValue(new Error("ETIMEDOUT after write"));
+    const goal = `Enqueue timeout probe ${Date.now()} — the job must not survive.`;
+
+    await createRun({ userId, projectId, researchGoal: goal }).catch(() => undefined);
+
+    const run = await prisma.researchRun.findFirstOrThrow({ where: { researchGoal: goal } });
+    runIds.push(run.id);
+    expect(removeRunFromQueueMock).toHaveBeenCalledWith(run.id);
+  });
+});
+
+describe("[9] pauseRun writes the pause before it touches the queue", () => {
+  it("never removes the job while the row still says queued", async () => {
+    const runId = await insertRun({ status: "queued" });
+
+    // The old order removed the job first. If the status update then failed,
+    // the job was gone and the row still read `queued`: nothing would start the
+    // run, and findStaleSessions cannot see it either — it requires status
+    // `running` plus an active session. The run was simply lost.
+    let statusWhenJobWasRemoved: string | null = null;
+    removeRunFromQueueMock.mockImplementation(async (id: string) => {
+      const row = await prisma.researchRun.findUniqueOrThrow({ where: { id } });
+      statusWhenJobWasRemoved = row.status;
+      return { outcome: "removed" };
+    });
+
+    await pauseRun(runId, userId);
+
+    expect(statusWhenJobWasRemoved).toBe("paused");
+    const run = await prisma.researchRun.findUniqueOrThrow({ where: { id: runId } });
+    expect(run.status).toBe("paused");
+  });
+
+  it("puts the status back when the queue refuses, so a 409 is not left on a paused row", async () => {
+    const runId = await insertRun({ status: "queued" });
+    removeRunFromQueueMock.mockResolvedValue({ outcome: "locked", error: "locked by another worker" });
+
+    const err = await pauseRun(runId, userId).catch((e) => e);
+    expect((err as HttpError).status).toBe(409);
+    // Nothing was removed, so restoring the status restores the run exactly.
+    const run = await prisma.researchRun.findUniqueOrThrow({ where: { id: runId } });
+    expect(run.status).toBe("queued");
+  });
+});
+
+describe("[3] resumeRun does not leave a paused run queued with no job", () => {
+  it("restores paused and rejects when the enqueue throws", async () => {
+    const runId = await insertRun({ status: "paused" });
+    enqueueRunMock.mockRejectedValue(new Error("redis unreachable"));
+
+    const err = await resumeRun(runId, userId).catch((e) => e);
+    expect(err).toBeInstanceOf(HttpError);
+    expect((err as HttpError).status).toBe(503);
+
+    // `queued` with no job is the invisible state: nothing starts it, and the
+    // stale scan cannot reconcile it because that requires status `running`
+    // plus an active session. A safely paused run must stay paused.
+    const run = await prisma.researchRun.findUniqueOrThrow({ where: { id: runId } });
+    expect(run.status).toBe("paused");
+  });
+});
+
+describe("[1] a follow-up message does not destroy the completion record it cannot replace", () => {
+  it("restores the terminal run and session when the enqueue throws", async () => {
+    const completedAt = new Date("2026-08-29T10:00:00Z");
+    const runId = await insertRun({
+      status: "completed_with_limit",
+      error: "max_runtime",
+      completedAt,
+      maxIterations: 10,
+    });
+    const session = await prisma.agentSession.create({
+      data: { runId, status: "completed", maxIterations: 10, iterationCount: 4, completedAt },
+    });
+    enqueueRunMock.mockRejectedValue(new Error("redis unreachable"));
+
+    const err = await appendRunMessage(runId, userId, "One more angle, please.").catch((e) => e);
+    expect(err).toBeInstanceOf(HttpError);
+    expect((err as HttpError).status).toBe(503);
+
+    // Without compensation the completion record is simply gone: completedAt
+    // and error nulled, the session reopened, status `queued` and no job —
+    // which nothing starts and findStaleSessions cannot see, because it
+    // requires status `running` plus an active session. A finished run
+    // disappears into limbo because a chat message arrived while Redis was down.
+    const run = await prisma.researchRun.findUniqueOrThrow({ where: { id: runId } });
+    expect(run.status).toBe("completed_with_limit");
+    expect(run.error).toBe("max_runtime");
+    expect(run.completedAt).not.toBeNull();
+
+    const fresh = await prisma.agentSession.findUniqueOrThrow({ where: { id: session.id } });
+    expect(fresh.status).toBe("completed");
+    expect(fresh.completedAt).not.toBeNull();
+  });
+});
+
+describe("[11] duplicating an uncapped run does not silently cap it", () => {
+  it("carries a null maxModelCostUsd through instead of collapsing it to the default", async () => {
+    const runId = await insertRun({ status: "completed", maxModelCostUsd: null });
+
+    const dup = await duplicateRun(runId, userId);
+    runIds.push(dup.id);
+
+    // `run.maxModelCostUsd ?? undefined` turned "deliberately uncapped" into
+    // "unspecified", and createRun turns unspecified into DEFAULTS
+    // (currently $2.00) — erasing the exact distinction createRun documents.
+    expect(dup.maxModelCostUsd).toBeNull();
+    expect(dup.maxModelCostUsd).not.toBe(DEFAULTS.maxModelCostUsd);
+  });
+
+  it("still copies an explicit cap unchanged", async () => {
+    const runId = await insertRun({ status: "completed", maxModelCostUsd: 0.75 });
+    const dup = await duplicateRun(runId, userId);
+    runIds.push(dup.id);
+    expect(dup.maxModelCostUsd).toBe(0.75);
   });
 });

@@ -202,8 +202,12 @@ describe("requested follow-up searches actually get executed", () => {
       { payload: { target: "literature_retrieval", queries: ["temporal reasoning benchmark agent memory", "already asked this"] } },
     ] as never);
     // One of the two was already issued in a prior pass — it must not repeat.
+    // `toolName` is part of the row now: "already searched" is a per-provider
+    // question (a query pubmed answered says nothing about github), so the
+    // fixture has to say WHO answered it. pubmed is the only enabled provider
+    // in this run.
     vi.mocked(prisma.toolCall.findMany).mockResolvedValue([
-      { input: { query: "Already Asked This" } },
+      { toolName: "pubmed.search", input: { query: "Already Asked This" } },
     ] as never);
 
     const { runLiteratureRetrieval } = await import("@/lib/agents/scientist/literature");
@@ -330,6 +334,41 @@ describe("domain anchoring separates shared mechanism words from shared domain",
       DOMAIN,
     );
     expect(r.relevant).toHaveLength(2);
+  });
+
+  // [2026-08-30] The anchor was an unconditional AND over words pulled from a
+  // free-text domain label. For "AI / machine learning — LLM agent memory" the
+  // anchors are {machine, agent, memory}, so a repository README that never
+  // uses one of those three words was rejected however much of the run's own
+  // mechanism vocabulary it matched — and mechanism vocabulary is exactly what
+  // a code host returns. The run's best evidence, discarded for not repeating
+  // the label on the tin.
+  it("keeps a document that matches the mechanism vocabulary but never says the domain's own words", () => {
+    const bitemporalRepo = doc(
+      "someone/bitemporal-store",
+      "A bitemporal entity graph with valid-time and transaction-time edges. Supports " +
+        "spreading activation over the graph and turn-level granularity for retrieval.",
+    );
+
+    const r = filterByRelevance(TOPIC, [bitemporalRepo], DOMAIN);
+
+    expect(
+      r.relevant,
+      "a document matching four topic terms was rejected for not containing machine/agent/memory",
+    ).toHaveLength(1);
+  });
+
+  it("still applies the anchor at the bare minimum overlap, where two words can be coincidence", () => {
+    // The counterpart that keeps the tiebreak honest: the traffic-prediction
+    // paper matches exactly MIN_OVERLAP_TERMS, which is where the domain has
+    // to decide. Above that threshold the overlap speaks for itself.
+    const r = filterByRelevance(
+      TOPIC,
+      [doc("Intersection Turn-Level Traffic Flow Prediction Based on Spatio-Temporal Dynamic Graph Networks")],
+      DOMAIN,
+    );
+    expect(r.relevant).toHaveLength(0);
+    expect(r.rejected[0].matchedTerms).toHaveLength(MIN_OVERLAP_TERMS);
   });
 
   it("fails open when no domain is given, rather than discarding everything", () => {

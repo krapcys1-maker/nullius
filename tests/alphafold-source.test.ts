@@ -67,6 +67,50 @@ describe("alphafoldSearch — an unsearchable query is a failure, not an empty r
     expect(truncation!.message).toContain("P38398");
   });
 
+  /**
+   * [2026-08-30] The mirror image of the defect above, introduced by the fix
+   * for a different one. expectOk now throws on every non-2xx, so a 404 — the
+   * database answering that it holds no predicted structure for a valid
+   * accession — was caught and pushed into `failures`. literature.ts marks a
+   * provider failed and reschedules it on any failure entry, so one protein
+   * without a model took the whole AlphaFold provider down for the run.
+   */
+  it("records a 404 as an absence, not as a provider failure", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const acc = url.split("/").pop() ?? "";
+        if (acc === "P01308") return { ok: false, status: 404, json: async () => ({}), text: async () => "not found" };
+        return entryResponse(acc);
+      }),
+    );
+
+    const result = await alphafoldSearch({ query: "P04637, P01308" });
+
+    expect(result.documents).toHaveLength(1);
+    expect(result.documents[0].url).toBe("https://alphafold.ebi.ac.uk/entry/P04637");
+    // The whole point: a definitive negative answer must not read as an outage.
+    expect(result.failures).toEqual([]);
+    // But it must still be recorded — "no entry exists" and "never asked" are
+    // exactly the two things this module keeps having to keep apart.
+    expect(result.notFound).toEqual(["P01308"]);
+  });
+
+  it("still records a 403 as a failure — that one really is the provider refusing", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: false, status: 403, json: async () => ({}), text: async () => "forbidden" })),
+    );
+
+    const result = await alphafoldSearch({ query: "P04637" });
+
+    expect(result.documents).toEqual([]);
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures[0].source).toBe("alphafold.P04637");
+    expect(result.failures[0].message).toContain("403");
+    expect(result.notFound).toBeUndefined();
+  });
+
   it("stays failure-free when every named accession was looked up", async () => {
     vi.stubGlobal(
       "fetch",

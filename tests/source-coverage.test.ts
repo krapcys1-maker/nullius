@@ -328,6 +328,47 @@ describe("[3] required provider rate-limited / errored", () => {
     expect(providersNeedingRetrieval(assessment.coverage)).toContain("github");
   });
 
+  // [2026-08-30] `completed` was deliberately sticky across passes and `failed`
+  // was not — it was read off the LAST pass alone. The retry the supervisor
+  // schedules after a 401 pass issues zero queries (every query is already in
+  // the ToolCall log) and therefore observes no failure, so the merge produced
+  // failed:false / completed:false: github moved from failedProviders to
+  // missingProviders, the verdict flipped from RETRIEVAL_FAILED to
+  // INCOMPLETE_SOURCE_COVERAGE, gapSummary claimed a provider searched 15
+  // times was "never searched", and the 401 disappeared from the report
+  // entirely because failureReason only prints when `c.failed`.
+  it("a later ZERO-QUERY pass does not erase the earlier failure", async () => {
+    const run = await makeRun({
+      requiredEvidenceClasses: ["CODE_VERIFIED"],
+      sourceConfig: { github: { enabled: true } },
+    });
+    await recordRetrievalPass(run.id, [
+      {
+        provider: "github",
+        attempted: true,
+        completed: false,
+        failed: true,
+        failureReason: "HTTP 401: Bad credentials",
+        documentsFound: 0,
+        queriesIssued: 15,
+      },
+    ]);
+    // The retry: nothing left to ask, so nothing failed either. This pass
+    // learned nothing and must not be allowed to overwrite what pass 1 learned.
+    await recordRetrievalPass(run.id, [
+      { provider: "github", attempted: true, completed: false, failed: false, documentsFound: 0, queriesIssued: 0 },
+    ]);
+
+    const assessment = await assessSourceCoverage(run);
+
+    expect(assessment.failedProviders, "the 401 was forgotten by the next pass").toContain("github");
+    expect(assessment.missingProviders, "a provider searched 15 times reported as never searched").not.toContain(
+      "github",
+    );
+    expect(assessment.verdict).toBe("RETRIEVAL_FAILED");
+    expect(assessment.gapSummary).toContain("401");
+  });
+
   it("a later successful pass supersedes the earlier failure", async () => {
     const run = await makeRun({
       requiredEvidenceClasses: ["CODE_VERIFIED"],

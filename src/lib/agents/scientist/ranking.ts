@@ -39,7 +39,19 @@ export async function runRanking(
   ctx: AgentInvocation,
 ): Promise<AgentExecResult<{ debates: number; ranked: number; declinedReason?: "insufficient_candidates" }>> {
   const candidates = await prisma.hypothesis.findMany({
-    where: { runId: ctx.run.id, status: { in: ["clustered", "generated", "evolved", "selected"] } },
+    // "debated" belongs here, and its absence inverted every re-rank. This
+    // agent marks its own top half `debated` at the end of a pass (below), so
+    // a re-rank triggered by fresh evidence — isRankingStale() fires on
+    // evidence timestamps, not on status — saw ONLY the hypotheses pass 1 had
+    // ranked lowest. It debated those, then wrote them as rank 1, 2, 3. The
+    // Ranking table ends up holding several rows at rank 1, and meta-review
+    // reads `orderBy: { rank: "asc" }` with no recency tiebreak, so the
+    // worst-ranked hypotheses can present as the run's best.
+    //
+    // Re-ranking is supposed to reconsider the field in the light of new
+    // evidence; excluding the incumbents makes it a contest between the
+    // losers.
+    where: { runId: ctx.run.id, status: { in: ["clustered", "generated", "evolved", "selected", "debated"] } },
     orderBy: { overallScore: "desc" },
     take: MAX_HYPOTHESES_FOR_TOURNEY,
   });

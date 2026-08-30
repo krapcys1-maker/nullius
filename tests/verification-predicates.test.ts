@@ -238,6 +238,91 @@ describe("verifyTask predicates", () => {
     await prisma.researchRun.deleteMany({ where: { id: iso.runId } });
   });
 
+  // [2026-08-30] The all-failed branch above was guarded by a RUN-WIDE
+  // document count while every other verifier in the file scopes to the task
+  // with `createdAt: { gte: taskStartTime(taskId) }`. So the branch was
+  // reachable exactly once: as soon as a run had stored any document at all, a
+  // later pass whose every call returned HTTP 401 read `sources = 12` from a
+  // different task's documents, skipped the branch, and verified as
+  // successful. The circuit breaker never saw the outage.
+  it("LiteratureRetrievalAgent fails an all-failed pass even when EARLIER passes stored documents", async () => {
+    const iso = await createIsolatedRun("isolated run: all-calls-failed after an earlier successful pass");
+    // What the earlier, successful pass left behind. It is not this task's.
+    for (let i = 0; i < 12; i++) {
+      await prisma.sourceDocument.create({
+        data: {
+          runId: iso.runId,
+          sourceType: "openalex",
+          title: `earlier pass doc ${i}`,
+          authors: [],
+          raw: {},
+        },
+      });
+    }
+    // A moment later, so the documents above are strictly older than this task.
+    const task = await prisma.agentTask.create({
+      data: {
+        runId: iso.runId,
+        sessionId: iso.sessionId,
+        agentName: "LiteratureRetrievalAgent",
+        title: "retrieval-401-after-success",
+        description: "retrieval-401-after-success",
+        status: "running",
+        startedAt: new Date(Date.now() + 1000),
+      },
+    });
+    for (let i = 0; i < 39; i++) {
+      await prisma.toolCall.create({
+        data: {
+          runId: iso.runId,
+          sessionId: iso.sessionId,
+          taskId: task.id,
+          agentName: "LiteratureRetrievalAgent",
+          toolName: "github.search",
+          input: { query: `q${i}` },
+          error: "HTTP 401: Bad credentials",
+        },
+      });
+    }
+
+    const res = await verifyTask(iso.runId, task.id, "LiteratureRetrievalAgent");
+
+    expect(
+      res.passed,
+      "a pass whose every call returned 401 verified as successful, on the strength of another task's documents",
+    ).toBe(false);
+    expect(res.details).toMatchObject({ toolCalls: 39, toolFailures: 39 });
+
+    await prisma.researchRun.deleteMany({ where: { id: iso.runId } });
+  });
+
+  it("LiteratureRetrievalAgent passes a no-call pass when the run already holds documents", async () => {
+    // The counterpart that stops the scoping above from being applied
+    // everywhere: a pass that issues no calls at all is a legitimate
+    // completion (source budget already met, or every enabled provider covered
+    // by an earlier pass), and must not be failed for storing nothing new.
+    const iso = await createIsolatedRun("isolated run: retrieval no-op pass over an existing corpus");
+    await prisma.sourceDocument.create({
+      data: { runId: iso.runId, sourceType: "openalex", title: "already stored", authors: [], raw: {} },
+    });
+    const task = await prisma.agentTask.create({
+      data: {
+        runId: iso.runId,
+        sessionId: iso.sessionId,
+        agentName: "LiteratureRetrievalAgent",
+        title: "retrieval-noop",
+        description: "retrieval-noop",
+        status: "running",
+        startedAt: new Date(Date.now() + 1000),
+      },
+    });
+
+    const res = await verifyTask(iso.runId, task.id, "LiteratureRetrievalAgent");
+    expect(res.passed).toBe(true);
+
+    await prisma.researchRun.deleteMany({ where: { id: iso.runId } });
+  });
+
   it("LiteratureRetrievalAgent still passes when some calls succeeded, even with no documents", async () => {
     // The counterpart: this is what stops the assertion above from being true
     // of any input at all. A pass where a provider answered — and genuinely

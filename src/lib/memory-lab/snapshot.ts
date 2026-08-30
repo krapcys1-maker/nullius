@@ -86,6 +86,21 @@ export async function createSnapshot(options?: {
         label: options?.label ?? null,
       },
     }),
+    // KNOWN GAP — MemoryLabSnapshotRecord cannot hold a complete negative.
+    //
+    // CanonicalMemoryRecord has `rejectionReason` and `reopenCondition`
+    // (schema.prisma:675-676); MemoryLabSnapshotRecord does not, so the 17
+    // fields copied below are every field there is a column for. The write gate
+    // requires both on NEGATIVE_EVIDENCE and REJECTED_HYPOTHESIS, which means a
+    // snapshot cannot reseed a single negative record — and
+    // validateSnapshotIntegrity will not say so, because its aggregate hash
+    // covers only dedupHash and contentHash.
+    //
+    // Fixing this needs two columns on MemoryLabSnapshotRecord and a re-taken
+    // snapshot; schema changes are out of scope here. Until then,
+    // seedExperimentalProviderFromSnapshot refuses outright rather than
+    // producing a Memory B quietly missing the class of record that suppresses
+    // future work.
     prisma.memoryLabSnapshotRecord.createMany({
       data: liveRecords.map((r) => ({
         snapshotId,

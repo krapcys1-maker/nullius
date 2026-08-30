@@ -45,10 +45,30 @@ export interface RetryOptions {
  */
 class NonRetryableHttpError extends Error {
   readonly retryable = false;
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
 }
 
 function isRetryable(err: unknown): boolean {
   return !(err instanceof NonRetryableHttpError);
+}
+
+/**
+ * The status behind a thrown non-2xx, for the callers that must tell a
+ * definitive answer from a provider failure.
+ *
+ * Not every 4xx means "we failed to ask". An AlphaFold 404 for a well-formed
+ * accession is the database answering: there is no predicted structure for that
+ * protein. Recording that as a failure made literature.ts mark the entire
+ * provider failed and reschedule it — a real answer turned into an outage.
+ * Callers must not re-parse the message string to find this out.
+ */
+export function httpErrorStatus(err: unknown): number | undefined {
+  return err instanceof NonRetryableHttpError ? err.status : undefined;
 }
 
 export async function fetchWithRetry(
@@ -64,6 +84,14 @@ export async function fetchWithRetry(
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    // The timer is deliberately left armed past the success path (see below),
+    // which also meant it held the Node event loop open for the full timeoutMs
+    // — 25s per request, and inspectRepository issues 14 requests per repo, so
+    // a finished worker sat idle waiting on deadlines nobody was waiting for.
+    // unref keeps the deadline exactly as armed while removing its claim on the
+    // loop: if the process has nothing else to do, the pending abort is not a
+    // reason to stay alive.
+    timer.unref?.();
     try {
       const res = await fetch(url, {
         ...init,
@@ -100,7 +128,7 @@ export async function fetchWithRetry(
         // empty result set. NonRetryableHttpError is what makes the first half
         // of that sentence true — thrown as a plain Error, it was caught below
         // and retried like a network blip.
-        throw new NonRetryableHttpError(`HTTP ${res.status} from ${url}: ${text.slice(0, 200)}`);
+        throw new NonRetryableHttpError(res.status, `HTTP ${res.status} from ${url}: ${text.slice(0, 200)}`);
       }
       return res;
     } catch (err) {

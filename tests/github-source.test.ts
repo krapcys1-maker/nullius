@@ -168,6 +168,52 @@ describe("githubSearch", () => {
     expect(result.documents[0].abstract).toBe("Fallback description");
   });
 
+  /**
+   * [2026-08-30] fetchReadme caught everything and returned undefined, so a
+   * failed README read was indistinguishable from a repository that has none.
+   * With an expired token the search endpoint still answers 200 while every
+   * README fetch 401s: the run recorded `completed: true, documentsFound: 10`
+   * believing it had read ten READMEs, and handledFailure could not see it
+   * because nothing was ever put in `failures`.
+   */
+  it("reports a 401 on the README fetch instead of silently falling back to the description", async () => {
+    const fetchMock = mockFetchDispatch({
+      search: searchResponse([repoItem({ description: "Fallback description" })]),
+      readme: () => ({ ok: false, status: 401, json: async () => ({}), text: async () => "Bad credentials" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { githubSearch } = await freshGithubSource({ GITHUB_TOKEN: "ghp_expired" });
+
+    const result = await githubSearch({ query: "q" });
+
+    // The document is still produced — a bad README must not lose the repo.
+    expect(result.documents).toHaveLength(1);
+    expect(result.documents[0].abstract).toBe("Fallback description");
+    // But the run must be able to tell that no README was actually read.
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures[0].source).toContain("readme");
+    expect(result.failures[0].message).toContain("401");
+    expect(result.failures[0].message).toContain("octocat/example");
+  });
+
+  it("does not report a 404 README — that is a repo without one, not a failure", async () => {
+    // literature.ts marks a provider failed, and reschedules it, on any single
+    // failure entry. Reporting the ordinary no-README case would take the whole
+    // GitHub provider down for the run: the same conflation, facing the other
+    // way.
+    const fetchMock = mockFetchDispatch({
+      search: searchResponse([repoItem({ description: "Fallback description" })]),
+      readme: () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "Not Found" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { githubSearch } = await freshGithubSource({ GITHUB_TOKEN: undefined });
+
+    const result = await githubSearch({ query: "q" });
+
+    expect(result.documents[0].abstract).toBe("Fallback description");
+    expect(result.failures).toEqual([]);
+  });
+
   it("caps README fetches even when more results are returned", async () => {
     const items = Array.from({ length: 8 }, (_, i) => repoItem({ full_name: `octocat/repo-${i}` }));
     let readmeCalls = 0;
@@ -237,6 +283,11 @@ describe("githubHealth", () => {
     const health = await githubHealth();
     expect(health.ok).toBe(false);
     expect(health.message).toContain("403");
+    // Exactly the probe's own status line, not fetchWithRetry's thrown message.
+    // githubHealth was the last health() probe still on the throwing expectOk
+    // default, so its `res.ok ? ... : ...` branch could never run and a 403 was
+    // reported as an exception rather than as reachability.
+    expect(health.message).toBe("HTTP 403");
   });
 });
 
