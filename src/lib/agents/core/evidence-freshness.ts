@@ -28,9 +28,24 @@ export const MAX_VERIFICATION_PASSES = 3;
 export const MAX_RANKING_PASSES = 3;
 
 export interface StalenessCheck {
+  /**
+   * True when new material exists AND the stage may still act on it — this is
+   * the supervisor's scheduling signal, not a pure statement about the corpus.
+   * When the pass budget is spent this is `false` even though new material
+   * arrived; `newSourcesSince` and `withinPassBudget` together are what
+   * distinguish "nothing new" from "new, but we have stopped looking".
+   */
   stale: boolean;
-  /** Sources created after the stage last completed. */
-  newSourcesSince: number;
+  /**
+   * Sources created after the stage last completed, or `null` when no count
+   * was performed because the stage has never completed.
+   *
+   * `null`, not `0`. A zero here used to be returned by the never-ran branch,
+   * where nothing had been counted at all — a measurement that was never taken
+   * reported as a measurement of none, which is the defect this codebase keeps
+   * finding in its own ledgers.
+   */
+  newSourcesSince: number | null;
   lastCompletedAt: Date | null;
   /** False when the pass budget is exhausted, regardless of new material. */
   withinPassBudget: boolean;
@@ -40,13 +55,24 @@ export interface StalenessCheck {
 async function lastCompletionOf(runId: string, agentName: string): Promise<{ at: Date | null; passes: number }> {
   const completed = await prisma.agentTask.findMany({
     where: { runId, agentName, status: "completed" },
-    orderBy: { completedAt: "desc" },
     select: { completedAt: true, createdAt: true },
   });
-  return {
-    at: completed[0]?.completedAt ?? completed[0]?.createdAt ?? null,
-    passes: completed.length,
-  };
+  // Reduced in JS rather than by `orderBy: { completedAt: "desc" }` + [0].
+  //
+  // Postgres sorts DESC as NULLS FIRST, so any completed row whose completedAt
+  // is null — the case the `?? createdAt` fallback below exists for, so it is
+  // anticipated — sorted to the FRONT and became "the last completion". Every
+  // staleness answer for that run was then computed against an arbitrary
+  // task's createdAt: too early and the run re-verifies material it has
+  // already seen, too late and genuinely new sources are counted as zero and
+  // the evidence is never re-verified. Ordering by the column that may be
+  // absent is what made the absence decide the answer.
+  let at: Date | null = null;
+  for (const t of completed) {
+    const candidate = t.completedAt ?? t.createdAt;
+    if (candidate && (at == null || candidate.getTime() > at.getTime())) at = candidate;
+  }
+  return { at, passes: completed.length };
 }
 
 /**
@@ -60,7 +86,7 @@ export async function isVerificationStale(runId: string): Promise<StalenessCheck
   if (at == null) {
     return {
       stale: false,
-      newSourcesSince: 0,
+      newSourcesSince: null,
       lastCompletedAt: null,
       withinPassBudget,
       reason: "verification has not run yet — the first-pass gate covers this",
@@ -107,7 +133,7 @@ export async function isRankingStale(runId: string): Promise<StalenessCheck> {
   if (at == null) {
     return {
       stale: false,
-      newSourcesSince: 0,
+      newSourcesSince: null,
       lastCompletedAt: null,
       withinPassBudget,
       reason: "ranking has not run yet — the first-pass gate covers this",
@@ -119,6 +145,7 @@ export async function isRankingStale(runId: string): Promise<StalenessCheck> {
   });
 
   if (newEvidenceSince === 0) {
+    // A counted zero, unlike the never-ran branch above.
     return { stale: false, newSourcesSince: 0, lastCompletedAt: at, withinPassBudget, reason: "no new evidence since ranking" };
   }
   if (!withinPassBudget) {

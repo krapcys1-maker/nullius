@@ -11,6 +11,18 @@ export interface VerifyResult {
 }
 
 /**
+ * Title of the memory row carrying the run's completion criteria.
+ *
+ * Shared with the writer (`runInitializer`) rather than repeated as a literal
+ * in both files: the InitializerAgent verifier below identifies that row by
+ * title, and a title changed on one side only would silently stop identifying
+ * it. Declared here, in the module that must not import the agent — harness.ts
+ * imports this file eagerly and the scientist agents lazily, to keep the
+ * Anthropic SDK out of edge bundles — so the dependency runs agent -> core.
+ */
+export const COMPLETION_CRITERIA_MEMORY_TITLE = "Completion criteria";
+
+/**
  * An agent's own completion output, when it is available. Most verifiers
  * re-derive everything from durable rows and never need this — it exists for
  * the handful of agents whose own return value is the only place a legitimate
@@ -41,20 +53,60 @@ export const VERIFIERS: Record<
   VerifiableAgentName,
   (runId: string, taskId: string, result?: TaskOutput) => Promise<VerifyResult>
 > = {
-  InitializerAgent: async (runId) => {
-    const memCount = await prisma.agentMemory.count({
-      where: { runId, memoryType: { in: ["objective", "plan", "decision"] } },
-    });
-    const cpCount = await prisma.agentCheckpoint.count({
-      where: { runId, checkpointType: "initialization" },
-    });
-    if (memCount < 1 || cpCount < 1) {
+  InitializerAgent: async (runId, taskId) => {
+    // Scoped to THIS pass and specific about WHICH memories, unlike the
+    // version this replaces. That one counted
+    // `memoryType: { in: ["objective", "plan", "decision"] }` run-wide and
+    // passed on `>= 1`, which is two separate holes in the one verifier that
+    // guards the first agent every run dispatches:
+    //
+    //   - the union. "decision" is the memory type most agents in this
+    //     codebase write, and runInitializer writes four rows (objective,
+    //     plan, and two decisions). A single surviving row of ANY of the three
+    //     types satisfied the predicate, so a pass that wrote a retrieval-plan
+    //     decision and no objective and no plan verified as "ok" — and the
+    //     objective and the completion criteria are what every later agent
+    //     reads.
+    //   - the run-wide scope, which every other verifier in this file
+    //     deliberately does not use. It let a later InitializerAgent pass be
+    //     confirmed by rows an earlier pass had written.
+    //
+    // Both are the shape this file exists to catch, sitting in its first
+    // entry. runInitializer writes all four rows and the checkpoint
+    // unconditionally after its paid call returns, so requiring the two
+    // load-bearing ones by type cannot fail a correct pass.
+    const startedAt = await taskStartTime(taskId);
+    const [objective, plan, criteria, cpCount] = await Promise.all([
+      prisma.agentMemory.count({ where: { runId, memoryType: "objective", createdAt: { gte: startedAt } } }),
+      prisma.agentMemory.count({ where: { runId, memoryType: "plan", createdAt: { gte: startedAt } } }),
+      prisma.agentMemory.count({
+        where: {
+          runId,
+          memoryType: "decision",
+          title: COMPLETION_CRITERIA_MEMORY_TITLE,
+          createdAt: { gte: startedAt },
+        },
+      }),
+      prisma.agentCheckpoint.count({
+        where: { runId, checkpointType: "initialization", createdAt: { gte: startedAt } },
+      }),
+    ]);
+    const missing = [
+      objective < 1 ? "objective memory" : null,
+      plan < 1 ? "plan memory" : null,
+      criteria < 1 ? "completion-criteria memory" : null,
+      cpCount < 1 ? "initialization checkpoint" : null,
+    ].filter(Boolean);
+    if (missing.length > 0) {
       return {
         passed: false,
-        reason: "Initialization requires at least one objective/plan memory and one initialization checkpoint.",
+        reason:
+          `Initialization did not write ${missing.join(", ")} in this pass. Every later agent reads these; ` +
+          `a run that advances without them plans, generates and verifies against no objective.`,
+        details: { objective, plan, criteria, cpCount },
       };
     }
-    return { passed: true, reason: "ok" };
+    return { passed: true, reason: "ok", details: { objective, plan, criteria, cpCount } };
   },
 
   LiteratureRetrievalAgent: async (runId, taskId) => {

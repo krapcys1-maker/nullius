@@ -242,7 +242,14 @@ export function formatPriorContext(items: RecallResultItem[], tokenBudget: numbe
   const verified = byType(["VERIFIED_EVIDENCE"]);
   const sourceClaims = byType(["SOURCE_CLAIM"]);
   const negative = byType(["NEGATIVE_EVIDENCE"]);
-  const hypotheses = byType(["FINAL_HYPOTHESIS", "REJECTED_HYPOTHESIS"]);
+  // Split, deliberately. These used to share one list under the heading
+  // "PRIOR HYPOTHESES", with nothing marking which was which — so a later run
+  // read a REFUTED hypothesis as a prior finding, in the same shape and the
+  // same section as one that survived. That is worse than omitting it: the
+  // block is the only thing the model sees, and it was being told a rejected
+  // idea and an accepted one were the same kind of thing.
+  const hypotheses = byType(["FINAL_HYPOTHESIS"]);
+  const rejected = byType(["REJECTED_HYPOTHESIS"]);
   const openQuestions = byType(["OPEN_QUESTION"]);
   const other = items.filter(
     (i) => !["VERIFIED_EVIDENCE", "SOURCE_CLAIM", "NEGATIVE_EVIDENCE", "FINAL_HYPOTHESIS", "REJECTED_HYPOTHESIS", "OPEN_QUESTION"].includes(i.record.memoryType),
@@ -268,6 +275,45 @@ export function formatPriorContext(items: RecallResultItem[], tokenBudget: numbe
           })
           .join("\n");
 
+  /**
+   * A rejected hypothesis renders its cause AND its way back.
+   *
+   * The write gate refuses a REJECTED_HYPOTHESIS that carries neither
+   * rejectionReason nor reopenCondition — it insists on both, precisely so a
+   * later run can judge whether the rejection was earned. The renderer then
+   * dropped both, so the gate was enforcing the collection of information the
+   * system discarded at the one point where it could have any effect.
+   *
+   * Found by a live round trip (scripts/smoke-rejection-reason.ts), not by the
+   * suite: the field survives storage and recall perfectly, and every unit test
+   * covering it passed. It is the same defect as the original write-only
+   * rejectionReason, moved one hop further out — which is why the check that
+   * caught it asserts on the rendered block rather than on the stored record.
+   *
+   * "Rejected, no reason given" is not a weaker version of this. It is an
+   * instruction to stop looking, with nothing attached that could ever
+   * overturn it.
+   */
+  const rejectedSection = (title: string, list: RecallResultItem[]) =>
+    list.length === 0
+      ? null
+      : `${title}:\n` +
+        list
+          .map((i) => {
+            const r = i.record as { rejectionReason?: string; reopenCondition?: string };
+            const reason = r.rejectionReason?.trim();
+            const reopen = r.reopenCondition?.trim();
+            const lines = [`- ${i.record.content}`];
+            // Say so explicitly when a reason is absent. A rejection whose
+            // cause is missing must not read like one that never had a cause
+            // to give; the gate makes this unreachable for new records, and
+            // rows written before it existed can still surface here.
+            lines.push(`  REJECTED BECAUSE: ${reason && reason.length > 0 ? reason : "(no reason recorded — treat this rejection as unverified)"}`);
+            if (reopen) lines.push(`  REOPEN IF: ${reopen}`);
+            return lines.join("\n");
+          })
+          .join("\n");
+
   const parts = [
     PRIOR_CONTEXT_LABEL,
     section("PRIOR VERIFIED RESEARCH MEMORY", verified),
@@ -275,6 +321,7 @@ export function formatPriorContext(items: RecallResultItem[], tokenBudget: numbe
     section("PRIOR SOURCE CLAIMS (a source describing itself — not verified)", sourceClaims),
     negativeSection("PRIOR NEGATIVE RESULTS", negative),
     section("PRIOR HYPOTHESES", hypotheses),
+    rejectedSection("PRIOR REJECTED HYPOTHESES (refuted — do not treat as findings)", rejected),
     section("OPEN QUESTIONS", openQuestions),
     other.length ? section("OTHER PRIOR CONTEXT", other) : null,
   ].filter((p): p is string => Boolean(p));

@@ -40,14 +40,32 @@ function inMemoryStore(): CanonicalRecordStore {
   };
 }
 
+/**
+ * The fixture is CODE_VERIFIED, not PAPER_CLAIM.
+ *
+ * It used to be PAPER_CLAIM, and the write gate has since been tightened to
+ * refuse a NEGATIVE_EVIDENCE record whose epistemic class does not actually
+ * verify anything — a negative nobody checked suppresses future work on the
+ * strength of an assertion. That tightening is correct and this fixture was
+ * simply left behind by it, so the smoke test failed on its own setup and
+ * never reached the hop it exists to exercise.
+ *
+ * Raising the fixture's class is the right correction, not relaxing the gate:
+ * the gate's class rule already has its own unit coverage, while the round
+ * trip this file tests — does reopenCondition survive being written to and
+ * read back from a real store — has none anywhere else. That hop is exactly
+ * where rejectionReason was lost for weeks: written into the index metadata,
+ * rebuilt from Postgres, and silently absent on recall while every unit test
+ * passed, because they all asserted the write.
+ */
 const RECORD: MemoryRecordInput = {
   memoryType: "NEGATIVE_EVIDENCE",
   content: `${MARKER}: top-1-text-seeded graph expansion did not improve recall of specific systems.`,
-  sourceType: "PAPER",
+  sourceType: "REPOSITORY",
   sourceUrl: "https://example.org/smoke",
-  epistemicStatus: "PAPER_CLAIM",
+  epistemicStatus: "CODE_VERIFIED",
   reopenCondition:
-    "Reopen if a query-seeded (not top-1-seeded) expansion is measured on the same held-out set. This negative rests on https://example.org/smoke (PAPER_CLAIM).",
+    "Reopen if a query-seeded (not top-1-seeded) expansion is measured on the same held-out set. This negative rests on inspection of the implementation at https://example.org/smoke (CODE_VERIFIED).",
 };
 
 function check(label: string, ok: boolean, detail = ""): boolean {
