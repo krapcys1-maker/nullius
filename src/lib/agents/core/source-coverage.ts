@@ -150,8 +150,32 @@ export function maxEvidenceClassForSource(
   // look promote a paper to a repository claim. The rule is not "take the
   // stronger of the two"; it is "reading the code is worth more than the
   // README, and nothing else here is worth anything".
-  const fromDepth = ceilingForDepth(inspectedDepth);
+  let fromDepth = ceilingForDepth(inspectedDepth);
   if (classRank(fromDepth) >= classRank("REPO_CLAIM")) return fromSource;
+
+  // A per-claim promotion caps at CODE_VERIFIED, even when the inspection
+  // reached BENCHMARK_FOUND.
+  //
+  // ceilingForDepth maps BENCHMARK_FOUND to EXTERNAL_MEASURED, and that is
+  // right for the REPOSITORY: eval and result artifacts are present, so a
+  // measured result exists somewhere in it. It is wrong for an arbitrary
+  // CLAIM that happens to cite that repository. Run cmtfoj5cy (V15,
+  // 2026-08-30) promoted eighteen claims to EXTERNAL_MEASURED on this path,
+  // including "INITE Brain persists typed facts on a graph with two clocks
+  // per fact" and "SeCom uses prompt compression to denoise memory retrieval"
+  // — architectural descriptions, not measurements. The model's own
+  // per-target rationales said "no EXTERNAL_MEASURED result was extracted",
+  // disagreeing with the ledger built beside them, which is how this surfaced.
+  //
+  // EXTERNAL_MEASURED means a measured result was read and tied to this
+  // claim. Nothing in the pipeline extracts one yet, so nothing may award it:
+  // "the repo contains a benchmark" and "this claim was benchmarked" are
+  // different statements, and collapsing them is the same conflation
+  // everything else here guards against.
+  // Only EXTERNAL_MEASURED is withheld. REPO_ARTIFACT_VERIFIED, which
+  // LOCALLY_REPRODUCED earns, means we ran the artifact ourselves — that is a
+  // stronger claim and a justified one, and must not be dragged down here.
+  if (fromDepth === "EXTERNAL_MEASURED") fromDepth = "CODE_VERIFIED";
 
   return classRank(fromDepth) < classRank(fromSource) ? fromDepth : fromSource;
 }

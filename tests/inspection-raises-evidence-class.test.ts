@@ -31,8 +31,23 @@ describe("a code inspection raises the evidence class of the source it read", ()
     expect(maxEvidenceClassForSource(githubSource, "CODE_INSPECTED")).toBe("CODE_VERIFIED");
   });
 
-  it("promotes to EXTERNAL_MEASURED when a benchmark was found — V13's hippograph-pro case", () => {
-    expect(maxEvidenceClassForSource(githubSource, "BENCHMARK_FOUND")).toBe("EXTERNAL_MEASURED");
+  it("caps a benchmark-found repository at CODE_VERIFIED for any individual claim", () => {
+    // ceilingForDepth maps BENCHMARK_FOUND to EXTERNAL_MEASURED, and that is
+    // right for the REPOSITORY — eval and result artifacts are present. It is
+    // wrong for an arbitrary CLAIM citing it. Run cmtfoj5cy promoted eighteen
+    // claims this way, including "INITE Brain persists typed facts on a graph
+    // with two clocks per fact" — an architectural description, not a
+    // measurement. "The repo contains a benchmark" and "this claim was
+    // benchmarked" are different statements.
+    expect(maxEvidenceClassForSource(githubSource, "BENCHMARK_FOUND")).toBe("CODE_VERIFIED");
+  });
+
+  it("never awards EXTERNAL_MEASURED from an inspection depth alone", () => {
+    // Nothing in the pipeline extracts a measured result and ties it to a
+    // claim, so nothing may award the class that asserts one was.
+    for (const depth of ["REPO_FOUND", "README_READ", "CODE_INSPECTED", "BENCHMARK_FOUND", "LOCALLY_REPRODUCED"] as const) {
+      expect(maxEvidenceClassForSource(githubSource, depth)).not.toBe("EXTERNAL_MEASURED");
+    }
   });
 
   it("does NOT promote on a shallow inspection", () => {
