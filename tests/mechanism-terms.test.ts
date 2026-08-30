@@ -147,3 +147,42 @@ describe("process work is not a knowledge gap", () => {
     expect(isProcessWork("Empirical evaluations of bitemporal knowledge graph memory for LLM agents")).toBe(false);
   });
 });
+
+describe("process work in a new register: imperative verbs and bookkeeping counts", () => {
+  it("catches the five instructions V10 (cmtb4podw…) actually searched for", () => {
+    expect(
+      isProcessWork(
+        "Resolve and document the 2 contradictory evidence rows and explicitly mark any unsupported claims.",
+      ),
+    ).toBe(true);
+    expect(
+      isProcessWork(
+        "Resolve the 2 contradictory evidence rows and document falsification status for each final candidate.",
+      ),
+    ).toBe(true);
+    expect(
+      isProcessWork(
+        "Resolve the two existing contradictory evidence rows and document how contradictions were addressed.",
+      ),
+    ).toBe(true);
+    expect(
+      isProcessWork(
+        "Deduplicate top hypotheses to exactly one candidate per failure mode (A: SeCom, B: Startorch, C: INITE Brain) and finalize the at most 3 distinct candidates.",
+      ),
+    ).toBe(true);
+    expect(
+      isProcessWork(
+        "Reduce 6 non-rejected / 5 top hypotheses to at most 3 final candidates, one per failure mode A, B, C, removing duplicate INITE Brain, SeCom, and Startorch entries.",
+      ),
+    ).toBe(true);
+  });
+
+  it("does not catch the real candidate-name searches from the same run", () => {
+    expect(isProcessWork("SeCom full paper and code to verify memory construction details")).toBe(false);
+    expect(isProcessWork("INITE Brain source code or docs showing session timestamp handling")).toBe(false);
+    expect(isProcessWork("Retrieval anchor escalation and multi-anchor reranking in agent memory")).toBe(false);
+    expect(isProcessWork("Measured evaluations of temporal representation loss and assistant-turn loss")).toBe(
+      false,
+    );
+  });
+});

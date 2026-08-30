@@ -88,6 +88,32 @@ const PROCESS_MARKERS = [
   /\bsearch\s+coverage\b/i,
   /\bsource\s+limitations\b/i,
   /\bhas\s+been\s+assigned\b/i,
+  // [2026-08-29] Run V10 (cmtb4podw…, the run that finally confirmed the
+  // Ranking/Evolution circuit-breaker fix works) still leaked 5 distinct
+  // process-work strings — each posted twice, once verbatim and once through
+  // toSearchQuery()'s keyword extraction, because queryFormsFor() derives
+  // both forms from one topic and this filter runs on the topic before that
+  // split. Every marker above was written for a specific verb or phrase seen
+  // once; VerificationAgent and CompletionAssessorAgent used different ones
+  // this time — "resolve", "deduplicate", "reduce N to M" — so none matched.
+  // Rather than add exactly those three verbs (fixing this run and no other),
+  // this targets what they have in common: an imperative verb aimed at the
+  // run's own state, or a bare count of the run's own bookkeeping objects.
+  // Neither shape occurs in a real mechanism query in this domain — those are
+  // noun phrases ("personalized pagerank retrieval"), never sentences telling
+  // the agent what to do to its own rows. Taken verbatim from that run:
+  //
+  //   "Resolve and document the 2 contradictory evidence rows and explicitly
+  //    mark any unsupported claims."
+  //   "Deduplicate top hypotheses to exactly one candidate per failure mode
+  //    (A: SeCom, B: Startorch, C: INITE Brain) and finalize the at most 3
+  //    distinct candidates."
+  //   "Reduce 6 non-rejected / 5 top hypotheses to at most 3 final
+  //    candidates, one per failure mode A, B, C, removing duplicate INITE
+  //    Brain, SeCom, and Startorch entries."
+  /^(resolve|deduplicate|dedupe|reduce)\b/i,
+  /\bfinalize\s+the\b/i,
+  /\b\d+\s+(non-rejected\s+)?(contradictory\s+)?(evidence\s+rows?|hypothes[ei]s(?:es)?|final\s+candidates?)\b/i,
 ];
 
 /**
