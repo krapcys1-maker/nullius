@@ -28,6 +28,8 @@ function mockGithub(opts: {
   files?: Record<string, string>;
   metaStatus?: number;
   treeStatus?: number;
+  /** Per-path status override, so a partial read failure can be simulated. */
+  fileStatus?: Record<string, number>;
 }) {
   return vi.fn(async (url: string) => {
     const ok = (status: number, json: unknown) => ({ ok: status < 400, status, json: async () => json, text: async () => "err" });
@@ -36,6 +38,8 @@ function mockGithub(opts: {
     const m = url.match(/\/contents\/(.+?)\?/);
     if (m) {
       const path = decodeURI(m[1]);
+      const forced = opts.fileStatus?.[path];
+      if (forced != null) return ok(forced, {});
       const content = opts.files?.[path];
       if (content == null) return ok(404, {});
       return ok(200, { content: b64(content), encoding: "base64" });
@@ -515,5 +519,121 @@ export function retrieve(q) {
     const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
 
     expect(r.outcome).toBe("CODE_VERIFIED");
+  });
+});
+
+/**
+ * [2026-08-30] Three ways an inspection can search less than it reports, all
+ * found by reading inspectRepository rather than by any failing test. Each one
+ * ends in the same place: a CODE_NOT_VERIFIED whose scope line describes a
+ * search that did not happen the way it says it did.
+ */
+describe("a negative must describe the search that actually happened", () => {
+  it("carries GitHub's truncated-tree flag into the result and into the summary", async () => {
+    // GitHub caps a recursive tree listing and sets truncated: true. The flag
+    // was declared on the response type and never read, so for a large repo
+    // the implementation file could simply be absent from the list we ranked
+    // and the run still reported "searched 1/1 source file(s)".
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { truncated: true, tree: [{ type: "blob", path: "src/a.py", size: 200 }] },
+        files: { "src/a.py": "def unrelated():\n    return 1" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+    expect(r.treeTruncated).toBe(true);
+    expect(describeInspection(r)).toMatch(/truncated/i);
+    expect(describeInspection(r)).toMatch(/does not establish that no implementation exists/);
+  });
+
+  it("reports treeTruncated false when GitHub returned the whole tree", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: { tree: [{ type: "blob", path: "src/a.py", size: 200 }] },
+        files: { "src/a.py": "def unrelated():\n    return 1" },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.treeTruncated).toBe(false);
+    expect(describeInspection(r)).not.toMatch(/truncated/i);
+  });
+
+  it("records every failed file read, not only the first, and says how many failed", async () => {
+    // A rate limit that lets one read through and rejects the rest used to be
+    // invisible: firstFailure was consulted only in the all-or-nothing
+    // INSPECTION_FAILED branch, so 2-of-3 failing produced a plain "no
+    // mechanism phrase or term matched in the files read".
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: {
+          tree: [
+            { type: "blob", path: "src/a.py", size: 200 },
+            { type: "blob", path: "src/b.py", size: 200 },
+            { type: "blob", path: "src/c.py", size: 200 },
+          ],
+        },
+        files: { "src/b.py": "def unrelated():\n    return 1" },
+        fileStatus: { "src/a.py": 403, "src/c.py": 403 },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    expect(r.outcome).toBe("CODE_NOT_VERIFIED");
+    expect(r.filesExamined).toEqual(["src/b.py"]);
+    expect(r.readFailures).toHaveLength(2);
+    expect(r.readFailures[0]).toContain("src/a.py");
+    expect(r.readFailures[0]).toContain("403");
+    const summary = describeInspection(r);
+    expect(summary).toContain("2 of 3 file read(s) failed");
+    expect(summary).toMatch(/does not establish that no implementation exists/);
+  });
+
+  it("caps matches per file, so a prose-heavy first file cannot end the whole scan", async () => {
+    // The cap used to break the FILE loop. A module whose comments name the
+    // mechanism 25 times exhausted it before any other file was fetched, and
+    // the implementation ranked directly below was never opened — a
+    // CODE_NOT_VERIFIED produced by our own budget accounting.
+    const chatty = [
+      "def helper():",
+      ...Array.from({ length: 30 }, (_, i) => `    # personalized pagerank, discussed in note ${i}`),
+      "    return 1",
+    ].join("\n");
+    const implementation = [
+      "def rank(graph, seeds):",
+      "    return personalized_pagerank(graph, seeds)",
+    ].join("\n");
+
+    vi.stubGlobal(
+      "fetch",
+      mockGithub({
+        tree: {
+          tree: [
+            { type: "blob", path: "src/aaa_notes.py", size: 900 },
+            { type: "blob", path: "src/bbb_rank.py", size: 300 },
+          ],
+        },
+        files: { "src/aaa_notes.py": chatty, "src/bbb_rank.py": implementation },
+      }),
+    );
+
+    const r = await inspectRepository("owner/repo", { phrases: ["personalized pagerank"], terms: [] });
+
+    // The file budget is spent, not abandoned.
+    expect(r.filesExamined).toContain("src/bbb_rank.py");
+    // And the verdict rests on the implementation the old cap hid.
+    expect(r.outcome).toBe("CODE_VERIFIED");
+    expect(r.verdictReason).toContain("src/bbb_rank.py");
+    // The cap itself still holds — per file, so one chatty file cannot fill
+    // the match list either.
+    expect(r.matches.filter((m) => m.file === "src/aaa_notes.py")).toHaveLength(25);
   });
 });

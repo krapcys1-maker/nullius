@@ -68,6 +68,16 @@ export async function mirrorCanonicalRecordToB(record: MemoryRecordInput): Promi
       evidenceStatus: record.evidenceStatus ?? null,
       verificationStatus: record.verificationStatus ?? null,
       provenance: record.provenance ?? null,
+      // Both of these exist on MemoryLabExperimentalRecord (its own schema
+      // comment: "Memory B must stay field-for-field identical to Memory A or
+      // a parity experiment measures the schema difference rather than the
+      // retrieval difference") and both were being dropped on the floor here.
+      // A NEGATIVE_EVIDENCE record arrived in B stripped of the one field that
+      // makes a negative actionable, and computeSyncStatus() compared only
+      // dedupHash/contentHash, so the loss reported SYNC_CLEAN — a mirror that
+      // silently drops a column while certifying itself complete.
+      rejectionReason: record.rejectionReason ?? null,
+      reopenCondition: record.reopenCondition ?? null,
       confidence: record.confidence ?? null,
       supersedes: record.supersedes ?? null,
       origin: "CONTINUOUS_MIRROR",
@@ -96,6 +106,8 @@ export async function mirrorCanonicalRecordToB(record: MemoryRecordInput): Promi
         evidenceStatus: data.evidenceStatus,
         verificationStatus: data.verificationStatus,
         provenance: data.provenance,
+        rejectionReason: data.rejectionReason,
+        reopenCondition: data.reopenCondition,
         confidence: data.confidence,
         supersedes: data.supersedes,
       },
@@ -146,6 +158,8 @@ export async function backfillCanonicalMirror(): Promise<{ attempted: number; mi
           evidenceStatus: r.evidenceStatus,
           verificationStatus: r.verificationStatus,
           provenance: r.provenance,
+          rejectionReason: r.rejectionReason,
+          reopenCondition: r.reopenCondition,
           confidence: r.confidence,
           supersedes: r.supersedes,
           origin: "CONTINUOUS_MIRROR",
@@ -165,6 +179,8 @@ export async function backfillCanonicalMirror(): Promise<{ attempted: number; mi
           evidenceStatus: r.evidenceStatus,
           verificationStatus: r.verificationStatus,
           provenance: r.provenance,
+          rejectionReason: r.rejectionReason,
+          reopenCondition: r.reopenCondition,
           confidence: r.confidence,
           supersedes: r.supersedes,
         },
@@ -187,44 +203,74 @@ export interface SyncStatusResult {
   missingInB: string[];
   missingInA: string[];
   contentMismatch: { dedupHash: string; aContentHash: string; bContentHash: string }[];
+  /**
+   * Records present in both banks whose content hashes agree but whose
+   * non-content canonical fields do not.
+   *
+   * contentHash covers `content` and nothing else, so a mirror that silently
+   * dropped a column certified itself SYNC_CLEAN: `reopenCondition` was in
+   * fact never copied at all, and this watchdog reported a clean sync over
+   * every negative in the bank with its reopen path missing. A field the
+   * comparison does not look at is a field the mirror does not have to carry.
+   */
+  fieldMismatch: { dedupHash: string; field: string; aValue: string | null; bValue: string | null }[];
   checkedAt: string;
 }
+
+/**
+ * The canonical fields compared beyond contentHash. Deliberately the two the
+ * mirror was found to be dropping rather than all sixteen: adding a field here
+ * without also adding it to the mirror turns every row into a false
+ * SYNC_DRIFT, so the list grows only alongside a proven copy.
+ */
+const COMPARED_FIELDS = ["rejectionReason", "reopenCondition"] as const;
 
 /**
  * Deterministic, zero-LLM sync watchdog (contract §3, §28). Compares
  * Memory A's canonical dedupHash/contentHash set against Memory B's
  * mirrored set — no network call beyond Postgres.
  *
- * SYNC_CLEAN: identical sets, identical content hashes.
+ * SYNC_CLEAN: identical sets, identical content hashes, and agreement on
+ *   every field in COMPARED_FIELDS.
  * SYNC_PENDING: B is missing records A has, but nothing present in both
  *   disagrees — the expected, transient state right after a burst of new
  *   writes (mirroring is fire-and-forget, not synchronous with A's write).
- * SYNC_DRIFT: content hash disagreement, or B has a canonical id A doesn't
- *   (structurally shouldn't happen — B never originates new canonical
- *   facts on its own in this phase) — treated as the more serious verdict.
+ * SYNC_DRIFT: content hash disagreement, a COMPARED_FIELDS disagreement, or
+ *   B has a canonical id A doesn't (structurally shouldn't happen — B never
+ *   originates new canonical facts on its own in this phase) — treated as
+ *   the more serious verdict.
  */
 export async function computeSyncStatus(): Promise<SyncStatusResult> {
   const bankId = bankIdForVariant(MIRROR_VARIANT);
+  const select = { dedupHash: true, contentHash: true, rejectionReason: true, reopenCondition: true } as const;
   const [aRows, bRows] = await Promise.all([
-    prisma.canonicalMemoryRecord.findMany({ select: { dedupHash: true, contentHash: true } }),
-    prisma.memoryLabExperimentalRecord.findMany({ where: { bankId }, select: { dedupHash: true, contentHash: true } }),
+    prisma.canonicalMemoryRecord.findMany({ select }),
+    prisma.memoryLabExperimentalRecord.findMany({ where: { bankId }, select }),
   ]);
 
-  const aByHash = new Map(aRows.map((r) => [r.dedupHash, r.contentHash]));
-  const bByHash = new Map(bRows.map((r) => [r.dedupHash, r.contentHash]));
+  type ComparedRow = { contentHash: string; rejectionReason: string | null; reopenCondition: string | null };
+  const aByHash = new Map<string, ComparedRow>(aRows.map((r) => [r.dedupHash, r]));
+  const bByHash = new Map<string, ComparedRow>(bRows.map((r) => [r.dedupHash, r]));
 
   const missingInB = [...aByHash.keys()].filter((h) => !bByHash.has(h));
   const missingInA = [...bByHash.keys()].filter((h) => !aByHash.has(h));
   const contentMismatch: SyncStatusResult["contentMismatch"] = [];
-  for (const [hash, aHash] of aByHash) {
-    const bHash = bByHash.get(hash);
-    if (bHash !== undefined && bHash !== aHash) {
-      contentMismatch.push({ dedupHash: hash, aContentHash: aHash, bContentHash: bHash });
+  const fieldMismatch: SyncStatusResult["fieldMismatch"] = [];
+  for (const [hash, aRow] of aByHash) {
+    const bRow = bByHash.get(hash);
+    if (bRow === undefined) continue;
+    if (bRow.contentHash !== aRow.contentHash) {
+      contentMismatch.push({ dedupHash: hash, aContentHash: aRow.contentHash, bContentHash: bRow.contentHash });
+    }
+    for (const field of COMPARED_FIELDS) {
+      const aValue = aRow[field] ?? null;
+      const bValue = bRow[field] ?? null;
+      if (aValue !== bValue) fieldMismatch.push({ dedupHash: hash, field, aValue, bValue });
     }
   }
 
   let verdict: SyncVerdict = "SYNC_CLEAN";
-  if (contentMismatch.length > 0 || missingInA.length > 0) verdict = "SYNC_DRIFT";
+  if (contentMismatch.length > 0 || fieldMismatch.length > 0 || missingInA.length > 0) verdict = "SYNC_DRIFT";
   else if (missingInB.length > 0) verdict = "SYNC_PENDING";
 
   return {
@@ -234,6 +280,7 @@ export async function computeSyncStatus(): Promise<SyncStatusResult> {
     missingInB,
     missingInA,
     contentMismatch,
+    fieldMismatch,
     checkedAt: new Date().toISOString(),
   };
 }

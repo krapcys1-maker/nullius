@@ -252,6 +252,126 @@ async function checkCostIsFullyAccounted(runId: string) {
   }
 }
 
+/**
+ * A source cited in support of a claim must have had its content retrieved.
+ *
+ * A title tells you a work exists and what its authors called it. Inferring
+ * what it measured or implemented from the title alone is how a paper became
+ * EXTERNAL_MEASURED with `abstract: null` in an earlier run — right by luck.
+ */
+async function checkCitedSourcesWereRead(runId: string) {
+  const rows = await prisma.evidence.findMany({
+    where: { runId, supportType: { in: ["supports", "contradicts"] } },
+    select: { claim: true, source: { select: { title: true, abstract: true } } },
+  });
+  const titleOnly = rows.filter((r) => r.source && (r.source.abstract ?? "").trim().length < 120);
+  if (titleOnly.length > 0) {
+    fail(
+      "cited-source-unread",
+      titleOnly.length > rows.length / 2 ? "HIGH" : "INFO",
+      `${titleOnly.length} of ${rows.length} supporting/contradicting claim(s) cite a source whose text was ` +
+        `never retrieved. Nothing in a title can support or contradict a claim.`,
+      [...new Set(titleOnly.map((r) => r.source!.title))].slice(0, 5),
+    );
+  }
+}
+
+/** Every hypothesis and source the report names must exist in this run. */
+async function checkReportCitesRealRows(runId: string) {
+  const report = await prisma.finalReport.findFirst({
+    where: { runId },
+    orderBy: { createdAt: "desc" },
+    select: { json: true },
+  });
+  if (!report) return;
+  const j = report.json as { bestHypothesis?: { id?: string } };
+  const bestId = j?.bestHypothesis?.id;
+  if (!bestId) return;
+
+  const exists = await prisma.hypothesis.count({ where: { id: bestId, runId } });
+  if (exists === 0) {
+    fail(
+      "report-cites-phantom-row",
+      "CRITICAL",
+      `The report's best hypothesis id "${bestId}" does not exist in this run. The database's "selected" ` +
+        `hypothesis and the report's headline answer are then two different things, with nothing saying so.`,
+    );
+  }
+}
+
+/** One run must produce one final report; more than one means a paid re-run. */
+async function checkSingleFinalReport(runId: string) {
+  const n = await prisma.finalReport.count({ where: { runId } });
+  if (n > 1) {
+    fail(
+      "duplicate-final-report",
+      "HIGH",
+      `${n} final reports for one run. Each is a separate paid MetaReview call, and a reader has no way to ` +
+        `know which is current.`,
+    );
+  }
+}
+
+/**
+ * Ranking rows accumulate across passes and are never superseded, so a report
+ * reading "rank 1..10" can be splicing three mutually obsolete tournaments.
+ */
+async function checkRankingsAreOnePass(runId: string) {
+  const rows = await prisma.ranking.findMany({ where: { runId }, select: { rank: true } });
+  if (rows.length === 0) return;
+  const rank1 = rows.filter((r) => r.rank === 1).length;
+  if (rank1 > 1) {
+    fail(
+      "rankings-from-multiple-passes",
+      "HIGH",
+      `${rows.length} ranking rows contain ${rank1} separate rank-1 entries, i.e. ${rank1} different ` +
+        `tournaments. A report reading them in rank order mixes superseded results as one list.`,
+    );
+  }
+}
+
+/**
+ * A run that produced a report while a required provider had failed is making
+ * claims about a corpus it could not assemble.
+ */
+async function checkNoConclusionOnFailedProvider(runId: string) {
+  const report = await prisma.finalReport.findFirst({
+    where: { runId },
+    orderBy: { createdAt: "desc" },
+    select: { json: true },
+  });
+  if (!report) return;
+  const cov = (report.json as { sourceCoverage?: { complete?: boolean; failedProviders?: string[]; verdict?: string } })
+    ?.sourceCoverage;
+  if (!cov) return notes.push("report has no sourceCoverage block — provider check skipped");
+
+  const verdict = (report.json as { candidateVerdict?: string })?.candidateVerdict ?? "";
+  const negative = ["ZERO_QUALIFYING_CANDIDATES", "NO_CANDIDATES_IN_SEARCHED_SOURCES"].includes(verdict);
+  if (negative && cov.complete === false) {
+    fail(
+      "negative-verdict-on-incomplete-coverage",
+      "CRITICAL",
+      `Verdict "${verdict}" asserts something about the world, but coverage is incomplete ` +
+        `(failed: ${(cov.failedProviders ?? []).join(", ") || "none listed"}). That claim is about our search.`,
+    );
+  }
+}
+
+/** An iteration that produced no durable row bought nothing. */
+async function checkIterationsDidWork(runId: string) {
+  const session = await prisma.agentSession.findFirst({ where: { runId }, select: { iterationCount: true } });
+  const tasks = await prisma.agentTask.count({ where: { runId, status: { in: ["completed", "failed"] } } });
+  if (!session || session.iterationCount === 0) return;
+  if (tasks < session.iterationCount * 0.5) {
+    fail(
+      "iterations-without-work",
+      "HIGH",
+      `${session.iterationCount} iterations produced only ${tasks} finished tasks. Iterations that dispatch ` +
+        `nothing still count against the budget that ends the run.`,
+    );
+  }
+}
+
 async function auditRun(runId: string) {
   const run = await prisma.researchRun.findUnique({
     where: { id: runId },
@@ -272,6 +392,12 @@ async function auditRun(runId: string) {
   await checkRetrievedReposWereOpened(runId);
   await checkNoProcessWorkDispatched(runId);
   await checkCostIsFullyAccounted(runId);
+  await checkCitedSourcesWereRead(runId);
+  await checkReportCitesRealRows(runId);
+  await checkSingleFinalReport(runId);
+  await checkRankingsAreOnePass(runId);
+  await checkNoConclusionOnFailedProvider(runId);
+  await checkIterationsDidWork(runId);
 
   const cost = await prisma.modelCall.aggregate({ where: { runId }, _sum: { estimatedCostUsd: true } });
   console.log(`\n${"=".repeat(72)}`);

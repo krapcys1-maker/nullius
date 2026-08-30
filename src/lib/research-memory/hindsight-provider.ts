@@ -297,22 +297,57 @@ export class HindsightResearchMemoryProvider implements ResearchMemoryProvider {
       const canonicalByHash = new Map(canonicalRows.map((c) => [c.dedupHash, c]));
 
       let droppedNoCanonical = 0;
-      const items = raw
-        .map((r) => {
-          const hash = extractDedupHash(r);
-          const canonical = hash ? canonicalByHash.get(hash) : undefined;
-          if (!canonical) {
-            droppedNoCanonical++;
-            return null; // no silent guessing — excluded per explicit policy, not mislabeled
-          }
-          return toRecallItem(r, canonical);
-        })
-        .filter((item): item is RecallResultItem => item !== null)
-        .slice(0, limit);
+      let collapsedDuplicates = 0;
+      /**
+       * `limit` counts DISTINCT records, not raw Hindsight nodes.
+       *
+       * The two-nodes-per-record split documented above is not a curiosity:
+       * it halved every recall. `limit` used to be applied to the raw node
+       * list, so a limit of 20 returned roughly the top 10 distinct records,
+       * each of them twice — and formatPriorContext() then spent the
+       * character budget rendering each one twice as well. parity.ts already
+       * corrects for exactly this when comparing two banks
+       * (distinctInOrder(), added after a live run produced jaccard=3);
+       * recall() itself did not, so the production prompt paid the cost on
+       * every run. That is a mechanical explanation for recall reliably
+       * surfacing broad mechanism families while missing specific systems:
+       * half the retrieval depth was spent on duplicates.
+       *
+       * Collapse happens BEFORE the slice, keyed on the canonical dedupHash —
+       * the same identity retain() writes and dedup.ts's canonicalRecordId()
+       * recovers. Map.set on an existing key keeps the original insertion
+       * position, so the surviving item stays at the rank of its
+       * best-ranked node while carrying the highest score seen for it.
+       */
+      const byCanonical = new Map<string, RecallResultItem>();
+      for (const r of raw) {
+        const hash = extractDedupHash(r);
+        const canonical = hash ? canonicalByHash.get(hash) : undefined;
+        if (!canonical) {
+          droppedNoCanonical++;
+          continue; // no silent guessing — excluded per explicit policy, not mislabeled
+        }
+        const item = toRecallItem(r, canonical);
+        if (!item) continue;
+        const existing = byCanonical.get(canonical.dedupHash);
+        if (!existing) {
+          byCanonical.set(canonical.dedupHash, item);
+          continue;
+        }
+        collapsedDuplicates++;
+        if ((item.score ?? -Infinity) > (existing.score ?? -Infinity)) byCanonical.set(canonical.dedupHash, item);
+      }
+      const items = [...byCanonical.values()].slice(0, limit);
       if (droppedNoCanonical > 0) {
         logger.warn(
           { droppedNoCanonical, totalRaw: raw.length },
           "recall: dropped items with no resolvable canonical metadata (UNKNOWN_METADATA policy)",
+        );
+      }
+      if (collapsedDuplicates > 0) {
+        logger.info(
+          { collapsedDuplicates, totalRaw: raw.length, distinctRecords: byCanonical.size, limit },
+          "recall: collapsed duplicate Hindsight nodes into distinct canonical records before applying the limit",
         );
       }
       const latencyMs = Date.now() - t0;

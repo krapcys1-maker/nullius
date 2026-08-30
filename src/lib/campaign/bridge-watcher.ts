@@ -538,7 +538,7 @@ export class ResearchBridgeWatcher {
       budgetCapUsd: this.budgetCapUsd,
     });
 
-    if (result.ready) {
+    if (result.readiness !== "BLOCKED") {
       this.setItem({
         ...base,
         status: "PROCESSED",
@@ -547,14 +547,21 @@ export class ResearchBridgeWatcher {
         contractVersion: contract.generatedAt,
         error: null,
       });
+      // The event carries the readiness verdict verbatim: "READY" means all
+      // ten gates were evaluated and passed, "READY_NEEDS_REVIEW" means
+      // nothing failed but at least one gate could not be evaluated at all
+      // (see IntakeGateStatus). The Campaign Supervisor is the thing that
+      // decides to spend money, so it is the thing that must be able to tell
+      // those two apart — previously it could not, because an unevaluable
+      // gate was reported as passed.
       this.emit({
         direction: "AAMR_TO_RESEARCHOS",
         eventType: "AAMR_RESEARCH_REQUEST_READY",
         messageId: request.requestId,
         path,
         contentHash: hash,
-        status: "READY",
-        details: { gates: result.gates },
+        status: result.readiness,
+        details: { gates: result.gates, uncheckedGates: result.uncheckedGates },
       });
     } else {
       const status = GATE_TO_STATUS[result.blockedBy!];

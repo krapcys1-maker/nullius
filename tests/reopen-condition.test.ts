@@ -21,7 +21,11 @@ function base(overrides: Partial<MemoryRecordInput> = {}): MemoryRecordInput {
 
 describe("a negative must say what would overturn it", () => {
   it("rejects NEGATIVE_EVIDENCE with no reopen condition", () => {
-    const r = validateWriteGate(base({ memoryType: "NEGATIVE_EVIDENCE" }));
+    // Carries a verifying class so this case isolates the reopen requirement —
+    // without one it would be rejected by the class floor instead (see the
+    // "a bucket named negative" suite below) and this test would stop testing
+    // the thing it names.
+    const r = validateWriteGate(base({ memoryType: "NEGATIVE_EVIDENCE", epistemicStatus: "EXTERNAL_MEASURED" }));
 
     expect(r.allowed).toBe(false);
     expect(r.reason).toContain("reopenCondition");
@@ -37,9 +41,10 @@ describe("a negative must say what would overturn it", () => {
   });
 
   it("treats whitespace as absent, the same way rejectionReason does", () => {
-    const r = validateWriteGate(base({ memoryType: "NEGATIVE_EVIDENCE", reopenCondition: "   " }));
+    const r = validateWriteGate(base({ memoryType: "NEGATIVE_EVIDENCE", epistemicStatus: "EXTERNAL_MEASURED", reopenCondition: "   " }));
 
     expect(r.allowed).toBe(false);
+    expect(r.reason).toContain("reopenCondition");
   });
 
   it("admits a negative that carries both halves", () => {
@@ -67,18 +72,18 @@ describe("a negative must say what would overturn it", () => {
 });
 
 describe("the condition is derived from the refutation, not invented", () => {
-  const evidenceInput = (supportType: string, source: Record<string, string> | null) => ({
+  const evidenceInput = (supportType: string, source: Record<string, string> | null, epistemicClass?: string) => ({
     runId: "run-1",
     researchGoal: "g",
     topHypotheses: [],
-    evidence: [{ hypothesisId: "h1", claim: "X does Y", supportType, source }],
+    evidence: [{ hypothesisId: "h1", claim: "X does Y", supportType, source, epistemicClass }],
     openQuestions: [],
     runSummary: "s",
   });
 
   it("names the source the negative rests on, so it can be checked", () => {
     const records = buildRunOutputRecords(
-      evidenceInput("contradicts", { url: "https://example.org/paper", doi: "10.1234/abc" }) as never,
+      evidenceInput("contradicts", { url: "https://example.org/paper", doi: "10.1234/abc" }, "EXTERNAL_MEASURED") as never,
     );
     const neg = records.find((r) => r.memoryType === "NEGATIVE_EVIDENCE");
 
@@ -89,16 +94,125 @@ describe("the condition is derived from the refutation, not invented", () => {
     expect(validateWriteGate(neg!).allowed).toBe(true);
   });
 
-  it("asks for more when the negative rests only on a repository's own README", () => {
+  it("asks for a matching rung back when the negative rests on inspected code", () => {
     const records = buildRunOutputRecords(
-      evidenceInput("contradicts", { url: "https://github.com/acme/thing" }) as never,
+      evidenceInput("contradicts", { url: "https://github.com/acme/thing" }, "CODE_VERIFIED") as never,
     );
     const neg = records.find((r) => r.memoryType === "NEGATIVE_EVIDENCE");
 
-    expect(neg!.epistemicStatus).toBe("REPO_CLAIM");
-    // The ladder read backwards: a REPO_CLAIM negative should not stand
-    // against a measurement, so the bar to overturn it is lower.
-    expect(neg!.reopenCondition).toContain("CODE_VERIFIED");
+    expect(neg!.epistemicStatus).toBe("CODE_VERIFIED");
+    // The ladder read backwards: a negative resting on code that was read is
+    // not overturned by a description of intent.
+    expect(neg!.reopenCondition).toContain("code");
+    expect(validateWriteGate(neg!).allowed).toBe(true);
+  });
+});
+
+/**
+ * Found 2026-08-30, by reading the gate next to the bucket it guards.
+ *
+ * VERIFIED_EVIDENCE has required a verifying class since 2026-08-26.
+ * NEGATIVE_EVIDENCE required only a reopenCondition, so a refutation resting
+ * on an unread abstract went into the bucket every later run reads as "PRIOR
+ * NEGATIVE RESULTS" — the strongest suppression signal in that prompt block.
+ * The asymmetry runs the wrong way: a wrong positive costs one run that checks
+ * and finds nothing, a wrong negative stops the check from ever being made.
+ */
+describe("a bucket named negative must contain evidence, not an assertion", () => {
+  it("refuses NEGATIVE_EVIDENCE resting on a paper's own abstract, reopen condition or not", () => {
+    const r = validateWriteGate({
+      memoryType: "NEGATIVE_EVIDENCE",
+      content: "Graph expansion does not improve recall.",
+      epistemicStatus: "PAPER_CLAIM",
+      reopenCondition: "Reopen if a measurement shows otherwise.",
+    });
+
+    expect(r.allowed).toBe(false);
+    expect(r.reason).toContain("actually verifies");
+  });
+
+  it("refuses it for a repository describing itself too", () => {
+    expect(
+      validateWriteGate({
+        memoryType: "NEGATIVE_EVIDENCE",
+        content: "x",
+        epistemicStatus: "REPO_CLAIM",
+        reopenCondition: "Reopen if code is read.",
+      }).allowed,
+    ).toBe(false);
+  });
+
+  it("admits it when something was actually measured or read", () => {
+    for (const cls of ["CODE_VERIFIED", "REPO_ARTIFACT_VERIFIED", "EXTERNAL_MEASURED", "AAMR_MEASURED"] as const) {
+      expect(
+        validateWriteGate({
+          memoryType: "NEGATIVE_EVIDENCE",
+          content: "x",
+          epistemicStatus: cls,
+          reopenCondition: "Reopen if a contradicting measurement appears.",
+        }).allowed,
+      ).toBe(true);
+    }
+  });
+
+  it("routes a sourced-but-unverified refutation to SOURCE_CLAIM, and says which way the source points", () => {
+    // The heading a SOURCE_CLAIM renders under says "not verified"; it does
+    // not say "and this source disagrees". Without the prefix the refutation
+    // would read as support for the claim it disputes.
+    const records = buildRunOutputRecords({
+      runId: "run-1",
+      researchGoal: "g",
+      topHypotheses: [],
+      evidence: [{ hypothesisId: "h1", claim: "X does Y", supportType: "contradicts", source: { doi: "10.1234/abc" } }],
+      openQuestions: [],
+      runSummary: "s",
+    } as never);
+
+    expect(records.filter((r) => r.memoryType === "NEGATIVE_EVIDENCE")).toHaveLength(0);
+    const claim = records.find((r) => r.memoryType === "SOURCE_CLAIM")!;
+    expect(claim.content).toContain("argues against this");
+    expect(claim.epistemicStatus).toBe("PAPER_CLAIM");
+    // The producer must not emit what its own gate would reject.
+    expect(validateWriteGate(claim).allowed).toBe(true);
+  });
+});
+
+/**
+ * Found 2026-08-30. The no-source rule existed for `unsupported` (dropped) and
+ * for `contradicts` (filed as an open question), and was never applied to
+ * `supports`. A supporting row with no url/doi/pmid was stored as SOURCE_CLAIM
+ * with sourceType PAPER and rendered to every later run under "PRIOR SOURCE
+ * CLAIMS (a source describing itself)". No source described anything — the
+ * model asserted it, and the record's own provenance field named a paper that
+ * does not exist.
+ */
+describe("a supporting claim with no source is not a source claim", () => {
+  const noSourceSupports = () =>
+    buildRunOutputRecords({
+      runId: "run-1",
+      researchGoal: "g",
+      topHypotheses: [],
+      evidence: [{ hypothesisId: "h1", claim: "X does Y", supportType: "supports", source: null }],
+      openQuestions: [],
+      runSummary: "s",
+    } as never);
+
+  it("files it as an open question, never as a source claim", () => {
+    const records = noSourceSupports();
+
+    expect(records.filter((r) => r.memoryType === "SOURCE_CLAIM")).toHaveLength(0);
+    expect(records.filter((r) => r.memoryType === "VERIFIED_EVIDENCE")).toHaveLength(0);
+    const open = records.filter((r) => r.memoryType === "OPEN_QUESTION");
+    expect(open).toHaveLength(1);
+    expect(open[0].content).toContain("no source was cited");
+    expect(open[0].content).toContain("X does Y");
+  });
+
+  it("does not invent a source type for a record that has no source", () => {
+    const open = noSourceSupports().find((r) => r.memoryType === "OPEN_QUESTION")!;
+    expect(open.sourceType).toBe("UNKNOWN");
+    expect(open.sourceId).toBeUndefined();
+    expect(open.sourceUrl).toBeUndefined();
   });
 });
 

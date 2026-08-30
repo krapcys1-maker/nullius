@@ -51,8 +51,19 @@ export async function githubSearch(input: SourceSearchInput): Promise<SourceSear
   const params = new URLSearchParams();
   params.set("q", input.query);
   params.set("per_page", String(limit));
-  params.set("sort", "stars");
-  params.set("order", "desc");
+  // No `sort`/`order`: omitting them is how GitHub's best-match relevance
+  // ranking is requested, and relevance is what this search is for.
+  //
+  // It used to force sort=stars&order=desc. The retrieval loop often calls
+  // with limit=1, so that asked "which is the most-starred repository that
+  // matches these words at all", not "which repository best matches them" —
+  // and returned a 40k-star general framework instead of the 300-star
+  // reference implementation of the mechanism under investigation. GitHub is
+  // the only source that can yield CODE_VERIFIED, so the one repository this
+  // returns decides whether code evidence is reachable at all; ranking it by
+  // popularity meant the run inspected the wrong repository and then recorded
+  // that the mechanism could not be found in code.
+
 
   try {
     const res = await fetchWithRetry(

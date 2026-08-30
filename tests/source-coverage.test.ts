@@ -12,7 +12,8 @@ import {
   EVIDENCE_CLASS_PROVIDERS,
   type RetrievalPassRecord,
 } from "@/lib/agents/core/source-coverage";
-import { ALL_SOURCE_IDS, DEFAULT_SOURCE_CONFIG, SOURCE_REGISTRY } from "@/lib/sources";
+import { ALL_SOURCE_IDS, DEFAULT_SOURCE_CONFIG, SOURCE_REGISTRY, type SourceId } from "@/lib/sources";
+import { allocateSourceQuotas } from "@/lib/agents/scientist/retrieval-policy";
 import { estimateTaskCostUsd, canAffordTask } from "@/lib/agents/core/budget-reservation";
 import { buildQueryVariants, buildQueryPlan } from "@/lib/agents/scientist/query-variants";
 
@@ -114,13 +115,94 @@ describe("provider-list drift guards", () => {
   });
 
   it("the LiteratureRetrievalAgent verifier counts every literature provider", async () => {
+    // This asserts the query the predicate actually ISSUES, not the text of
+    // its source. It used to read VERIFIERS.LiteratureRetrievalAgent
+    // .toString() and expect each provider name to appear somewhere in it —
+    // but Function.prototype.toString() returns comments too, and the comment
+    // above that query names "github" while explaining why omitting it was a
+    // bug. Deleting "github" from the `sourceType: { in: [...] }` array
+    // therefore left the guard green: the string it searched still contained
+    // the word, in prose, one line above the list that no longer did. So the
+    // predicate is invoked, and the `where` it hands to prisma is inspected.
     const { VERIFIERS } = await import("@/lib/agents/core/verification");
-    // Read the predicate's source to assert the allowlist, since the query is
-    // internal. github was omitted here, so a github-only run could store real
-    // documents and still fail its own verifier with "No source documents".
-    const src = VERIFIERS.LiteratureRetrievalAgent.toString();
+
+    const observedWheres: { sourceType?: { in?: unknown } }[] = [];
+    // Saved and reassigned by hand rather than with vi.spyOn: a prisma model
+    // delegate is proxy-backed, and mockRestore() deletes the property instead
+    // of putting the original method back, leaving prisma.sourceDocument.count
+    // undefined for every later test in this file.
+    const docs = prisma.sourceDocument as unknown as Record<string, unknown>;
+    const calls = prisma.toolCall as unknown as Record<string, unknown>;
+    const realDocCount = docs.count;
+    const realToolCount = calls.count;
+    docs.count = async (args: { where?: { sourceType?: { in?: unknown } } }) => {
+      if (args?.where) observedWheres.push(args.where);
+      return 0;
+    };
+    // Kept at 0 so the predicate takes its "no tool calls" branch and never
+    // touches the database; only the sourceType allowlist is under test here.
+    calls.count = async () => 0;
+    try {
+      await VERIFIERS.LiteratureRetrievalAgent("drift-guard-run", "drift-guard-task");
+    } finally {
+      docs.count = realDocCount;
+      calls.count = realToolCount;
+    }
+
+    expect(observedWheres, "the verifier never counted source documents at all").toHaveLength(1);
+    const counted = observedWheres[0].sourceType?.in;
+    expect(Array.isArray(counted), "the verifier no longer filters by sourceType").toBe(true);
     for (const sid of ["pubmed", "openalex", "crossref", "github"]) {
-      expect(src, `LiteratureRetrievalAgent verifier omits "${sid}"`).toContain(sid);
+      expect(counted, `LiteratureRetrievalAgent verifier omits "${sid}"`).toContain(sid);
+    }
+  });
+
+  // ------------------------------------------------------------------
+  // Retrieval weight coverage.
+  //
+  // retrieval-policy.ts keys its quota weights off `Partial<Record<SourceId,
+  // number>>` and falls back to `weights[id] ?? 1` for anything missing. Both
+  // tables list only pubmed/openalex/crossref, and the fallback of 1 is TWICE
+  // the largest explicit weight (openalex 0.5) and 6.7x the smallest (pubmed
+  // 0.15 on a general-domain run). So every provider added since — chembl,
+  // uniprot, alphafold, github — silently outranks every provider anyone
+  // actually weighted: enabling github on a general-domain run gives it
+  // 1/(1+0.15+0.5+0.35) = 50% of maxSources.
+  //
+  // `Partial<Record<…>>` is why tsc says nothing; tests/retrieval-policy.test.ts
+  // is why nothing else did — it declares its own
+  // `const ALL: SourceId[] = ["pubmed","openalex","crossref"]` and never
+  // allocates to any other provider, so the fallback path has no coverage.
+  //
+  // The tables are module-private, so this is expressed behaviourally: a
+  // provider with an explicit weight can never out-allocate the heaviest
+  // provider in that domain mode (both are 0.5), while an unweighted one
+  // always does.
+  //
+  // The tripwire fired as designed. This was written as `it.fails` because
+  // the assertion was true of the fix and false of the code, and the agent
+  // that wrote it was not permitted to touch src/lib/. Both weight tables are
+  // now total `Record<SourceId, number>` with the `?? 1` fallback removed, so
+  // the assertion holds and this is an ordinary guard again. A new SourceId
+  // without a weight is now a compile error as well.
+  it("every SourceId has an explicit retrieval weight", () => {
+    // Heaviest explicitly-weighted provider in each mode, both 0.5.
+    const reference: { biomedical: boolean; against: SourceId }[] = [
+      { biomedical: true, against: "pubmed" },
+      { biomedical: false, against: "openalex" },
+    ];
+    const BUDGET = 1000;
+    for (const { biomedical, against } of reference) {
+      for (const sid of ALL_SOURCE_IDS) {
+        if (sid === against) continue;
+        const q = allocateSourceQuotas([sid, against], BUDGET, biomedical);
+        expect(
+          q[sid],
+          `"${sid}" has no entry in the ${biomedical ? "BIOMEDICAL" : "GENERAL"}_WEIGHTS table, so it falls back ` +
+            `to weight 1 and takes ${q[sid]}/${BUDGET} slots against "${against}"'s ${q[against]} — an unweighted ` +
+            `provider outranking every weighted one`,
+        ).toBeLessThanOrEqual(q[against]);
+      }
     }
   });
 

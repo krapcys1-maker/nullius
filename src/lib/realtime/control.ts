@@ -51,17 +51,36 @@ function subClient(): Redis | null {
   return _sub;
 }
 
-export async function publishControl(runId: string, msg: ControlMessage): Promise<void> {
+/**
+ * Who a control message actually reached.
+ *
+ * `publishControl` used to return `void` and swallow every publish error into a
+ * warning, so interruptRun and cancelRun told the user "done" whether the
+ * signal reached the worker, reached nobody, or never left the process. An
+ * interrupt has no durable effect at all — it exists only as this message — so
+ * "delivered to nobody" and "delivered" have to be distinguishable by the
+ * caller, not just by whoever is reading logs.
+ */
+export interface ControlDelivery {
+  /** Handlers on this process's in-memory bus (tests, dev, same-process worker). */
+  localListeners: number;
+  /** Subscribers the Redis PUBLISH reached, or null when Redis is not configured. */
+  redisSubscribers: number | null;
+}
+
+export async function publishControl(runId: string, msg: ControlMessage): Promise<ControlDelivery> {
+  const channel = channelFor(runId);
   // Always emit locally so single-process scenarios (tests, dev) work even
   // if Redis hasn't connected yet.
-  localEmitter.emit(channelFor(runId), msg);
+  const localListeners = localEmitter.listenerCount(channel);
+  localEmitter.emit(channel, msg);
   const r = pubClient();
-  if (!r) return;
-  try {
-    await r.publish(channelFor(runId), JSON.stringify(msg));
-  } catch (err) {
-    logger.warn({ err: String(err), runId }, "publishControl failed");
-  }
+  if (!r) return { localListeners, redisSubscribers: null };
+  // No try/catch: a publish that never reached Redis delivered nothing, and the
+  // caller is the only place that knows whether that is fatal (interrupt) or a
+  // degradation of something already durable in Postgres (cancel, config).
+  const redisSubscribers = await r.publish(channel, JSON.stringify(msg));
+  return { localListeners, redisSubscribers };
 }
 
 export async function subscribeControl(
@@ -94,7 +113,14 @@ export async function subscribeControl(
     try {
       await r.subscribe(channel);
     } catch (err) {
-      logger.warn({ err: String(err), runId }, "control subscribe failed");
+      // A failed SUBSCRIBE used to be warned about and then followed by a
+      // well-formed subscription object, so the harness held a handle that
+      // could never receive an interrupt and believed the run was
+      // interruptible. Undo the half-built subscription and let the caller
+      // fail: a worker that cannot hear Stop must not start the run.
+      localEmitter.off(channel, localHandler);
+      r.off("message", remoteHandler);
+      throw err;
     }
   }
 

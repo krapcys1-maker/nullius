@@ -89,16 +89,21 @@ export class DeepSeekProvider implements ModelProvider {
   }
 
   /**
-   * Rough estimate using deepseek-v4-pro's off-peak, cache-miss listed rates
-   * ($0.66 / $1.98 per M input/output tokens). Ignores the peak-hour
-   * surcharge and the (much cheaper) cache-hit input rate, so this is a
-   * conservative upper bound, not an exact figure — confirm against the
-   * current DeepSeek pricing page before relying on this for budget alerts.
+   * Per-model estimate, keyed by model id (see DEEPSEEK_RATES_USD_PER_K).
+   *
+   * This used to hardcode deepseek-v4-pro's rates with no reference to
+   * `this.model`, while the router instantiates two providers at once — one on
+   * DEEPSEEK_MODEL, one on DEEPSEEK_FLASH_MODEL — so both tiers were billed at
+   * the reasoning tier's price whatever was configured.
+   *
+   * Still an upper bound rather than an exact figure: the rates below are the
+   * off-peak, cache-miss listed prices, ignoring the peak-hour surcharge and
+   * the much cheaper cache-hit input rate. Confirm against DeepSeek's current
+   * pricing page before relying on this for hard budget alerts.
    */
   estimateCostUsd(promptTokens: number, completionTokens: number): number {
-    const promptUsdPerK = 0.00066;
-    const completionUsdPerK = 0.00198;
-    return (promptTokens / 1000) * promptUsdPerK + (completionTokens / 1000) * completionUsdPerK;
+    const rate = deepseekRateFor(this.model);
+    return (promptTokens / 1000) * rate.promptUsdPerK + (completionTokens / 1000) * rate.completionUsdPerK;
   }
 
   // ---- internals ----
@@ -183,6 +188,47 @@ export class DeepSeekProvider implements ModelProvider {
       stopReason,
     };
   }
+}
+
+interface ModelRate {
+  promptUsdPerK: number;
+  completionUsdPerK: number;
+}
+
+/**
+ * USD per 1k tokens, keyed by model id, matched as a prefix (longest wins) so
+ * a dated or suffixed variant resolves to its family.
+ *
+ * Only deepseek-v4-pro's rates are recorded here because they are the only
+ * ones this repository has ever verified against the published price list
+ * (DEEPSEEK_MIGRATION.md §"estimateCostUsd is an approximation": $0.66 / $1.98
+ * per M input/output, off-peak, cache-miss). DEEPSEEK_FLASH_MODEL is
+ * deliberately absent rather than guessed — see UNKNOWN_MODEL_RATE.
+ */
+const DEEPSEEK_RATES_USD_PER_K: Record<string, ModelRate> = {
+  "deepseek-v4-pro": { promptUsdPerK: 0.00066, completionUsdPerK: 0.00198 },
+};
+
+/**
+ * What an unrecognised model id costs: the most expensive rate we know about.
+ *
+ * The flash tier is cheaper than the pro tier, so billing it here over-states
+ * its spend — which is the direction a budget gate must err in. Recording an
+ * unknown price as a low one would let a misconfigured model run past the cap
+ * unnoticed; recording it high, at worst, stops a run early and visibly. When
+ * a flash rate is confirmed against the pricing page, add it to the table
+ * above instead of relying on this.
+ */
+const UNKNOWN_MODEL_RATE: ModelRate = { promptUsdPerK: 0.00066, completionUsdPerK: 0.00198 };
+
+export function deepseekRateFor(model: string): ModelRate {
+  const id = model.trim().toLowerCase();
+  let best: { key: string; rate: ModelRate } | undefined;
+  for (const [key, rate] of Object.entries(DEEPSEEK_RATES_USD_PER_K)) {
+    if (!id.startsWith(key)) continue;
+    if (!best || key.length > best.key.length) best = { key, rate };
+  }
+  return best?.rate ?? UNKNOWN_MODEL_RATE;
 }
 
 function textFromChoice(res: OpenAI.Chat.ChatCompletion): string {

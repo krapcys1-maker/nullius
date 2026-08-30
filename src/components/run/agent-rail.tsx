@@ -18,6 +18,44 @@ const AGENTS: { key: string; label: string; agentName: string; phases: string[] 
 
 export const AGENT_RAIL = AGENTS;
 
+/**
+ * What the rail says about one agent.
+ *
+ * "never_ran" is the state this component did not have. `done` was computed as
+ * `completed.has(a.key) || isTerminal`, and isTerminal includes "failed" and
+ * "cancelled" — so a run that died at Generation rendered all twelve agents in
+ * the completed style, pixel-for-pixel identical to a run that genuinely
+ * finished all twelve. The rail is the first thing anyone looks at to find out
+ * how far a run got, and on exactly the runs where that question matters it
+ * answered "all the way".
+ *
+ * Terminal status is not evidence that an agent ran. The only evidence is the
+ * agent's own completed task, which is what `completed` carries.
+ */
+export type AgentRailState = "disabled" | "active" | "done" | "never_ran" | "pending";
+
+export function agentRailState(args: {
+  agentKey: string;
+  agentName: string;
+  currentPhase?: string | null;
+  status: string;
+  completed: Set<string>;
+  disabled?: Set<string>;
+  phases: string[];
+}): AgentRailState {
+  const { agentKey, agentName, currentPhase, status, completed, disabled, phases } = args;
+  if (disabled?.has(agentName)) return "disabled";
+  const terminal = isTerminalStatus(status);
+  if (!terminal && phases.includes(currentPhase ?? "")) return "active";
+  // Genuine completion only — never inferred from the run being over.
+  if (completed.has(agentKey)) return "done";
+  return terminal ? "never_ran" : "pending";
+}
+
+export function isTerminalStatus(status: string): boolean {
+  return ["completed", "completed_with_limit", "failed", "cancelled"].includes(status);
+}
+
 export function AgentRail({
   currentPhase,
   status,
@@ -31,28 +69,39 @@ export function AgentRail({
   disabled?: Set<string>;
   onToggleDisable?: (agentName: string, nextDisabled: boolean) => void;
 }) {
-  const isTerminal = ["completed", "completed_with_limit", "failed", "cancelled"].includes(status);
-  const active = (a: typeof AGENTS[number]) =>
-    a.phases.includes(currentPhase ?? "") && !isTerminal;
+  const isTerminal = isTerminalStatus(status);
   return (
     <div className="flex flex-col gap-0">
       {AGENTS.map((a, idx) => {
-        const isActive = active(a);
-        const done = completed.has(a.key) || isTerminal;
-        const isDisabled = disabled?.has(a.agentName) ?? false;
+        const state = agentRailState({
+          agentKey: a.key,
+          agentName: a.agentName,
+          currentPhase,
+          status,
+          completed,
+          disabled,
+          phases: a.phases,
+        });
+        const isDisabled = state === "disabled";
         return (
-          <div key={a.key} className="flex items-stretch gap-3 group">
+          <div key={a.key} className="flex items-stretch gap-3 group" data-agent-state={state}>
             <div className="relative flex flex-col items-center w-3">
               <span
                 className={cn(
                   "h-2 w-2 rounded-full mt-3",
-                  isDisabled
+                  state === "disabled"
                     ? "bg-zinc-800 opacity-50"
-                    : isActive
+                    : state === "active"
                       ? "bg-primary pulse-dot"
-                      : done
+                      : state === "done"
                         ? "bg-foreground"
-                        : "bg-zinc-700",
+                        : // never_ran is hollow: the run is over and this step
+                          // has nothing behind it. Distinct from the solid dot
+                          // of a step that ran, and from the filled grey of one
+                          // still waiting its turn.
+                          state === "never_ran"
+                          ? "bg-transparent border border-dashed border-zinc-600"
+                          : "bg-zinc-700",
                 )}
               />
               {idx < AGENTS.length - 1 && (
@@ -64,11 +113,11 @@ export function AgentRail({
                 <div
                   className={cn(
                     "text-xs mono tracking-wider uppercase",
-                    isDisabled
+                    state === "disabled"
                       ? "text-muted-foreground/50 line-through"
-                      : isActive
+                      : state === "active"
                         ? "text-primary"
-                        : done
+                        : state === "done"
                           ? "text-foreground"
                           : "text-muted-foreground",
                   )}
@@ -76,7 +125,9 @@ export function AgentRail({
                   {a.label}
                 </div>
                 <div className="text-[10px] mono text-muted-foreground/80 mt-0.5">
-                  {a.phases.join(", ")}
+                  {/* Said in words, not only in colour: a status conveyed by a
+                      dot alone is one nobody reads on the run that matters. */}
+                  {state === "never_ran" ? "did not run" : a.phases.join(", ")}
                 </div>
               </div>
               {onToggleDisable && !isTerminal && (

@@ -112,13 +112,16 @@ describe("write gate", () => {
     expect(validateWriteGate(VERIFIED)).toEqual({ allowed: true });
   });
 
-  it("[5] allows NEGATIVE_EVIDENCE that says what would overturn it", () => {
-    // Used to pass with content alone. A negative with no reopen condition is
-    // a dead end for every run that recalls it — see tests/reopen-condition.test.ts.
+  it("[5] allows NEGATIVE_EVIDENCE that was actually measured and says what would overturn it", () => {
+    // Used to pass with content alone, then with content + reopenCondition. It
+    // now also needs a class that verifies: a negative is the strongest
+    // suppression signal in the recalled prompt block, so it may not rest on a
+    // source's own say-so — see tests/reopen-condition.test.ts.
     expect(
       validateWriteGate({
         memoryType: "NEGATIVE_EVIDENCE",
         content: "X did not replicate.",
+        epistemicStatus: "EXTERNAL_MEASURED",
         reopenCondition: "Reopen if an independent replication reports a positive effect.",
       }).allowed,
     ).toBe(true);
@@ -232,6 +235,7 @@ describe("HindsightResearchMemoryProvider", () => {
     await provider.retain({
       memoryType: "NEGATIVE_EVIDENCE",
       content: "did not replicate",
+      epistemicStatus: "EXTERNAL_MEASURED",
       reopenCondition: "Reopen on an independent replication.",
     });
     await provider.retain({ memoryType: "OPEN_QUESTION", content: "does X generalize to Y?" });
@@ -339,6 +343,57 @@ describe("HindsightResearchMemoryProvider", () => {
     expect(captured.limit).toBeUndefined(); // not a real RecallRequest field
     expect(captured.tags).toContain("namespace:research_negative");
     expect(result.items.length).toBe(5); // 10 returned, capped to the requested limit client-side
+  });
+
+  /**
+   * Found 2026-08-30. `limit` was applied to the RAW Hindsight node list, and
+   * each retained record yields at least two nodes (a raw "observation" and a
+   * derived "world" fact — the provider's own class docblock says so, and
+   * parity.ts's distinctInOrder() already corrects for it). A limit of 20
+   * therefore returned about 10 distinct records, each of them twice, and
+   * formatPriorContext() then spent the prompt's character budget rendering
+   * each one twice as well. Half the retrieval depth, silently.
+   */
+  const twoNodesPerRecord = (hashes: string[]) =>
+    hashes.flatMap((h, i) => [
+      { id: `${h}-observation`, text: `record ${i}`, tags: [`dedup:${h}`], scores: { final: 0.9 - i * 0.1 } },
+      { id: `${h}-world`, text: `record ${i}`, tags: [`dedup:${h}`], scores: { final: 0.95 - i * 0.1 } },
+    ]);
+
+  it("[2026-08-30] recall()'s limit counts DISTINCT canonical records, not raw Hindsight nodes", async () => {
+    const hashes = ["hash0", "hash1", "hash2"];
+    vi.mocked(prisma.canonicalMemoryRecord.findMany).mockResolvedValueOnce(hashes.map((h) => canonicalRow(h)) as never);
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ results: twoNodesPerRecord(hashes) }),
+    })) as unknown as typeof fetch;
+
+    const provider = new HindsightResearchMemoryProvider("http://127.0.0.1:8888");
+    const result = await provider.recall("query", { limit: 2 });
+
+    expect(result.items).toHaveLength(2);
+    // Two DIFFERENT records — not one record delivered twice, which is what
+    // slicing the raw node list produced.
+    expect(result.items.map((i) => i.record.canonicalId)).toEqual(["hash0", "hash1"]);
+    // The surviving node for a record is its best-scoring one.
+    expect(result.items[0].score).toBe(0.95);
+  });
+
+  it("[2026-08-30] recall() returns every distinct record when the limit is not the binding constraint, collapsing duplicates rather than emitting them", async () => {
+    const hashes = ["hash0", "hash1", "hash2"];
+    vi.mocked(prisma.canonicalMemoryRecord.findMany).mockResolvedValueOnce(hashes.map((h) => canonicalRow(h)) as never);
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ results: twoNodesPerRecord(hashes) }),
+    })) as unknown as typeof fetch;
+
+    const provider = new HindsightResearchMemoryProvider("http://127.0.0.1:8888");
+    const result = await provider.recall("query", { limit: 20 });
+
+    expect(result.items).toHaveLength(3); // 6 raw nodes in, 3 records out
+    expect(new Set(result.items.map((i) => i.record.canonicalId)).size).toBe(3);
   });
 
   it("[M] recall() resolves memoryType from canonical metadata (Postgres), never from Hindsight's own metadata", async () => {

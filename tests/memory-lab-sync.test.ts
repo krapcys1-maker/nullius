@@ -63,6 +63,34 @@ describe("Memory Lab — continuous canonical mirror (sync.ts)", () => {
     expect(args.create.dedupHash).toBe(computeDedupKey(RECORD));
   });
 
+  /**
+   * Found 2026-08-30. The mirror copied 16 fields and silently dropped
+   * rejectionReason and reopenCondition, both of which exist on
+   * MemoryLabExperimentalRecord precisely so B stays field-for-field identical
+   * to A. A NEGATIVE_EVIDENCE record therefore arrived in B stripped of the
+   * one field that makes a negative actionable — and computeSyncStatus()
+   * compared only dedupHash/contentHash, so the loss still reported
+   * SYNC_CLEAN.
+   */
+  it("carries rejectionReason and reopenCondition into B, on both the create and the update path", async () => {
+    setMemoryLabEnabled(true);
+    await mirrorCanonicalRecordToB({
+      memoryType: "NEGATIVE_EVIDENCE",
+      content: "Graph expansion did not improve recall.",
+      epistemicStatus: "EXTERNAL_MEASURED",
+      rejectionReason: "lost every pairwise comparison",
+      reopenCondition: "Reopen if a query-seeded variant is measured on the same held-out set.",
+    });
+
+    const args = upsertMock.mock.calls[0][0];
+    expect(args.create.reopenCondition).toContain("query-seeded");
+    expect(args.create.rejectionReason).toBe("lost every pairwise comparison");
+    // The update path matters just as much: a record already mirrored before
+    // this fix must be repaired the next time it is written, not left stripped.
+    expect(args.update.reopenCondition).toContain("query-seeded");
+    expect(args.update.rejectionReason).toBe("lost every pairwise comparison");
+  });
+
   it("never throws even when the mirror write itself fails — Memory A's write already succeeded by the time this runs", async () => {
     setMemoryLabEnabled(true);
     upsertMock.mockRejectedValueOnce(new Error("db down"));
@@ -104,6 +132,22 @@ describe("Memory Lab — backfillCanonicalMirror", () => {
     expect(args.create.contentHash).toBe("c1-exact");
     expect(args.create.origin).toBe("CONTINUOUS_MIRROR");
     expect(args.where.bankId_dedupHash.bankId).toBe(bankIdForVariant("B0"));
+  });
+
+  it("backfills rejectionReason and reopenCondition too — the catch-up path had the same gap as the live mirror", async () => {
+    canonicalFindMany.mockResolvedValue([
+      {
+        dedupHash: "h1", contentHash: "c1", content: "x", memoryType: "NEGATIVE_EVIDENCE", epistemicStatus: "EXTERNAL_MEASURED",
+        sourceType: null, sourceId: null, sourceUrl: null, runId: null, mechanism: null, regime: null, failureMode: null,
+        evidenceStatus: null, verificationStatus: null, provenance: null, confidence: null, supersedes: null,
+        rejectionReason: "did not replicate", reopenCondition: "Reopen on an independent replication.",
+      },
+    ]);
+    await backfillCanonicalMirror();
+    const args = upsertMock.mock.calls[0][0];
+    expect(args.create.reopenCondition).toBe("Reopen on an independent replication.");
+    expect(args.create.rejectionReason).toBe("did not replicate");
+    expect(args.update.reopenCondition).toBe("Reopen on an independent replication.");
   });
 
   it("continues past a per-record failure and reports it instead of losing the whole batch", async () => {
@@ -152,6 +196,23 @@ describe("Memory Lab — sync watchdog (computeSyncStatus)", () => {
     const status = await computeSyncStatus();
     expect(status.verdict).toBe("SYNC_DRIFT");
     expect(status.contentMismatch).toEqual([{ dedupHash: "h1", aContentHash: "c1", bContentHash: "DIFFERENT" }]);
+  });
+
+  it("SYNC_DRIFT when a shared id agrees on content but B is missing the reopen condition — a hash-only comparison called this CLEAN", async () => {
+    // The exact live shape of the mirror bug: identical content, identical
+    // contentHash, and B holding null where A holds the negative's way out.
+    // contentHash covers `content` and nothing else, so this watchdog
+    // certified the loss as a clean sync.
+    canonicalFindMany.mockResolvedValue([
+      { dedupHash: "h1", contentHash: "c1", rejectionReason: null, reopenCondition: "Reopen on a query-seeded variant." },
+    ]);
+    experimentalFindMany.mockResolvedValue([{ dedupHash: "h1", contentHash: "c1", rejectionReason: null, reopenCondition: null }]);
+    const status = await computeSyncStatus();
+    expect(status.verdict).toBe("SYNC_DRIFT");
+    expect(status.contentMismatch).toEqual([]); // hashes agree — that was the whole problem
+    expect(status.fieldMismatch).toEqual([
+      { dedupHash: "h1", field: "reopenCondition", aValue: "Reopen on a query-seeded variant.", bValue: null },
+    ]);
   });
 
   it("SYNC_DRIFT when B has an id A doesn't (structurally shouldn't happen)", async () => {

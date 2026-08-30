@@ -6,7 +6,7 @@ import { writeMemory } from "@/lib/agents/core/memory";
 import { cancelPendingTasksForSession } from "@/lib/agents/core/task-ledger";
 import { HttpError, notFound, forbidden, badRequest } from "@/lib/auth/errors";
 import { logger } from "@/lib/utils/logger";
-import { publishControl } from "@/lib/realtime/control";
+import { publishControl, type ControlDelivery, type ControlMessage } from "@/lib/realtime/control";
 
 export interface CreateRunInput {
   userId: string;
@@ -99,7 +99,29 @@ export async function createRun(input: CreateRunInput) {
   try {
     await enqueueRun({ runId: run.id, reason: "user_created" });
   } catch (err) {
+    // A `queued` run with no job is a run that nothing will ever start, and
+    // nothing will ever notice: findStaleSessions only reconciles runs with
+    // status `running` that own an active session, and this row has neither.
+    // Logging the failure and returning 201 with a queued run made a dead row
+    // indistinguishable from a live one in the UI, for as long as anyone cared
+    // to wait. Record what actually happened and fail the request.
     logger.error({ err, runId: run.id }, "failed to enqueue run");
+    await prisma.researchRun.update({
+      where: { id: run.id },
+      data: {
+        status: "failed",
+        error: `enqueue_failed: ${String(err)}`.slice(0, 1000),
+        completedAt: new Date(),
+      },
+    });
+    await emitEvent({
+      runId: run.id,
+      agentName: "SupervisorAgent",
+      eventType: "error",
+      title: "Run could not be queued",
+      message: `The run was created but could not be handed to the worker queue: ${String(err)}`,
+    });
+    throw new HttpError(503, "enqueue_failed");
   }
 
   return run;
@@ -170,6 +192,30 @@ export async function pauseRun(runId: string, userId: string) {
   if (!["queued", "running"].includes(run.status)) {
     throw new HttpError(409, `cannot_pause_status:${run.status}`);
   }
+  if (run.status === "queued") {
+    // Writing `paused` is enough for a *running* run — the supervisor loop
+    // re-reads the run row every iteration and yields on `paused` — but it is
+    // not enough for a queued one, and this returned 200 as though it were:
+    //
+    //  - not yet claimed: the job is still in the queue, and the worker's
+    //    start-of-session terminal check knows only `cancelled` and
+    //    `completed`, so it picks the job up and runs the paused run anyway;
+    //  - already claimed: runSession has read the run row and is about to
+    //    write `running` over our `paused`, erasing the pause completely.
+    //
+    // Removing the job closes the first case. BullMQ refuses to remove a job a
+    // worker currently holds, which is how we detect the second — and a pause
+    // we cannot honour has to be refused, not reported as done.
+    const removal = await removeRunFromQueue(runId);
+    if (removal.outcome === "locked") {
+      throw new HttpError(409, "cannot_pause_claimed_run");
+    }
+    if (removal.outcome === "error") {
+      throw new HttpError(503, `cannot_pause_queue_unreachable:${removal.error ?? "unknown"}`);
+    }
+    // "absent" is fine: no job means nothing will pick this run up, so the
+    // status write alone genuinely pauses it.
+  }
   await prisma.researchRun.update({ where: { id: runId }, data: { status: "paused" } });
   await emitEvent({
     runId,
@@ -208,14 +254,49 @@ export async function cancelRun(runId: string, userId: string) {
   const sessions = await prisma.agentSession.findMany({ where: { runId } });
   for (const s of sessions) await cancelPendingTasksForSession(s.id);
   await removeRunFromQueue(runId);
-  await publishControl(runId, { type: "interrupt", reason: "cancelled" });
+  const delivery = await publishBestEffort(runId, { type: "interrupt", reason: "cancelled" });
   await emitEvent({
     runId,
     agentName: "SupervisorAgent",
     eventType: "session_cancelled",
     title: "Run cancelled",
-    message: "User cancelled the run.",
+    message:
+      delivery && delivery.localListeners + (delivery.redisSubscribers ?? 0) > 0
+        ? "User cancelled the run."
+        : // The `cancelled` status is already committed and the supervisor loop
+          // checks it every iteration, so the cancellation itself is real. What
+          // did not happen is the immediate abort of the in-flight model call —
+          // the run stops at the next iteration boundary instead, and that costs
+          // money. Say so in the log rather than letting it read as a clean stop.
+          "User cancelled the run. No live worker received the abort signal; an in-flight step will not be aborted until the next supervisor check.",
   });
+}
+
+/**
+ * Publish a control message whose primary effect is already durable in
+ * Postgres (cancel, config update, skip).
+ *
+ * publishControl no longer swallows transport errors, and it must not: for an
+ * interrupt, the message *is* the whole effect. But for these three the DB
+ * write is authoritative and the supervisor picks it up on its next iteration,
+ * so a Redis failure is a loss of immediacy, not a failed operation — reporting
+ * it as a failed cancel would be the same lie in the other direction. Record it
+ * where it can be seen and carry on. Returns null when nothing was published.
+ */
+async function publishBestEffort(runId: string, msg: ControlMessage): Promise<ControlDelivery | null> {
+  try {
+    return await publishControl(runId, msg);
+  } catch (err) {
+    logger.error({ err: String(err), runId, type: msg.type }, "control publish failed");
+    await emitEvent({
+      runId,
+      agentName: "SupervisorAgent",
+      eventType: "error",
+      title: `Control signal '${msg.type}' was not delivered`,
+      message: `The change is committed, but the live worker could not be signalled: ${String(err)}. It will take effect at the next supervisor iteration.`,
+    });
+    return null;
+  }
 }
 
 export async function duplicateRun(runId: string, userId: string) {
@@ -295,7 +376,7 @@ export async function updateRunConfig(runId: string, userId: string, patch: Upda
     message: summarizeConfig(data, patch),
     payload: data,
   });
-  await publishControl(runId, { type: "config_updated" });
+  await publishBestEffort(runId, { type: "config_updated" });
   return prisma.researchRun.findUniqueOrThrow({ where: { id: runId } });
 }
 
@@ -348,20 +429,44 @@ export async function skipStep(runId: string, userId: string, opts: SkipStepInpu
     message,
     payload: { agentName: opts.agentName, currentOnly: opts.currentOnly, enable: opts.enable, disabledAgents: disabled },
   });
-  await publishControl(runId, { type: "skip", agentName: opts.agentName, reason: message });
+  await publishBestEffort(runId, { type: "skip", agentName: opts.agentName, reason: message });
   return prisma.researchRun.findUniqueOrThrow({ where: { id: runId } });
 }
 
-export async function interruptRun(runId: string, userId: string, reason?: string) {
+/**
+ * Stop the in-flight step.
+ *
+ * Unlike pause/cancel/config, an interrupt writes nothing to Postgres: the
+ * pubsub message is the entire mechanism. If it reaches no subscriber, nothing
+ * whatsoever happened — the model call keeps streaming and keeps billing. This
+ * used to emit "User pressed Stop" *before* publishing and then swallow any
+ * delivery failure, so the durable event log recorded a stop that never
+ * occurred. Publish first, record what was actually delivered, and fail loudly
+ * when it was delivered to nobody.
+ */
+export async function interruptRun(
+  runId: string,
+  userId: string,
+  reason?: string,
+): Promise<ControlDelivery> {
   await getRunForUser(runId, userId);
+  const delivery = await publishControl(runId, { type: "interrupt", reason });
+  const reached = delivery.localListeners + (delivery.redisSubscribers ?? 0);
   await emitEvent({
     runId,
     agentName: "SupervisorAgent",
-    eventType: "task_aborted",
-    title: "User pressed Stop",
-    message: reason ?? "User requested interrupt.",
+    eventType: reached > 0 ? "task_aborted" : "error",
+    title: reached > 0 ? "User pressed Stop" : "Stop request reached no worker",
+    message:
+      reached > 0
+        ? (reason ?? "User requested interrupt.")
+        : `Interrupt was published but no worker is subscribed to this run's control channel; nothing was aborted. ${reason ?? ""}`.trim(),
+    payload: { reason, ...delivery },
   });
-  await publishControl(runId, { type: "interrupt", reason });
+  if (reached === 0) {
+    throw new HttpError(503, "interrupt_not_delivered");
+  }
+  return delivery;
 }
 
 export async function appendRunMessage(runId: string, userId: string, content: string) {
@@ -401,9 +506,55 @@ export async function appendRunMessage(runId: string, userId: string, content: s
   }
   // If the run has terminated, re-enqueue so the agent can act on the message.
   if (["completed", "completed_with_limit", "failed", "cancelled"].includes(run.status)) {
-    await prisma.researchRun.update({ where: { id: runId }, data: { status: "queued", completedAt: null } });
-    await enqueueRun({ runId, reason: "follow_up_message" });
+    // maxIterations is documented as a per-run limit but is enforced against
+    // `session.iterationCount`, and harness.ts's ensureSession only reuses a
+    // session whose status is active/paused. A terminal run's session is
+    // `completed`, so re-queuing minted a fresh session with iterationCount = 0
+    // and the run received a whole second iteration budget for the price of one
+    // chat message — repeatable as often as the user cared to type. Hand the
+    // terminal session back (status `paused`, which is what ensureSession
+    // looks for) so the count carries forward and the limit means what it says.
+    const carriedIterations = session?.iterationCount ?? 0;
+
+    // Re-entering with the budget already spent is not free. The supervisor's
+    // first act would be to re-hit the same gate, and finalizeWithLimit
+    // dispatches a paid partial MetaReview — the most expensive single call a
+    // run makes — producing a second report of the same kind as the first. So a
+    // follow-up message must not be a way to spend money on a run that has
+    // stopped: raising maxIterations or maxModelCostUsd (PATCH /config) is the
+    // explicit act that grants more budget, and typing a message is not.
+    const spentUsd = run.maxModelCostUsd == null ? 0 : await getModelCostUsd(runId);
+    const outOfCost = run.maxModelCostUsd != null && spentUsd >= run.maxModelCostUsd;
+    const outOfIterations = carriedIterations >= run.maxIterations;
+
+    if (outOfCost || outOfIterations) {
+      await emitEvent({
+        runId,
+        agentName: "SupervisorAgent",
+        eventType: "budget_limit",
+        title: "Follow-up message stored, run not resumed",
+        message: outOfCost
+          ? `Run has spent $${spentUsd.toFixed(4)} of its $${run.maxModelCostUsd!.toFixed(4)} budget; resuming would immediately re-hit the cost limit and pay for another partial report. Raise maxModelCostUsd to continue.`
+          : `Run has used ${carriedIterations} of ${run.maxIterations} iterations; resuming would immediately re-hit the iteration limit. Raise maxIterations to continue.`,
+        payload: { spentUsd, maxModelCostUsd: run.maxModelCostUsd, carriedIterations, maxIterations: run.maxIterations },
+      });
+    } else {
+      if (session && !["active", "paused"].includes(session.status)) {
+        await prisma.agentSession.update({
+          where: { id: session.id },
+          data: { status: "paused", completedAt: null },
+        });
+      }
+      await prisma.researchRun.update({
+        where: { id: runId },
+        // `error` holds the reason the run stopped (e.g. "max_cost"). Leaving it
+        // set on a run that is queued and running again describes a failure that
+        // is no longer happening, and survives into the next completion.
+        data: { status: "queued", completedAt: null, error: null },
+      });
+      await enqueueRun({ runId, reason: "follow_up_message" });
+    }
   }
-  await publishControl(runId, { type: "user_message", preview: trimmed.slice(0, 80) });
+  await publishBestEffort(runId, { type: "user_message", preview: trimmed.slice(0, 80) });
   return msg;
 }

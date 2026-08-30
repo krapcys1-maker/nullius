@@ -6,20 +6,26 @@
  * MemoryLabShadowLog (Hindsight-id-based — see the caveat below) after the
  * fact. $0 — pure Postgres reads.
  *
- * KNOWN LIMITATION, found and deliberately not silently worked around: this
- * phase discovered that ResearchRunMemoryContext.recordIds (Memory A's own
- * field) and MemoryLabShadowLog.aRecordIds/bRecordIds (built in the prior
- * phase) all store Hindsight's own internal memory id
- * (hindsight-provider.ts's `record.id = String(r.id ?? "")`), NOT the
- * canonical dedupHash — despite ResearchRunMemoryContext's own schema
- * docblock describing "dedupHash values of the records included." This
- * predates this phase and is not fixed here: fixing it means changing what
- * `record.id` means for every future real Memory A recall, a genuine
- * behavior change to Memory A's output shape, not a safe additive one.
- * MemoryLabSessionTrace (built this phase) recovers the real dedupHash from
- * each item's own `dedup:<hash>` tag instead, so per-record write/reuse
- * analysis is only exact from SESSION_MEMORY_TRACE data onward — see
- * docs/memory-lab/ARCHITECTURE.md §Known limitations.
+ * KNOWN LIMITATION, found and deliberately not silently worked around:
+ * ResearchRunMemoryContext.recordIds (Memory A's own field) used to store
+ * Hindsight's own internal memory id (hindsight-provider.ts's `record.id`),
+ * NOT the canonical dedupHash — despite that column's own schema docblock
+ * describing "dedupHash values of the records included."
+ *
+ * MemoryLabShadowLog.aRecordIds/bRecordIds had the same defect and it was
+ * worse there, because that table's whole purpose is comparing two banks:
+ * `record.id` is bank-scoped, so A's and B's could never match and every row
+ * ever written recorded overlapCount 0 — summarizeShadowOverlap() below then
+ * reported near-total disagreement no matter what the two banks returned.
+ * shadow.ts now derives the canonical dedupHash from each item's own
+ * `dedup:<hash>` tag, the same way trace.ts and parity.ts do; that needed no
+ * change to what `record.id` means for Memory A's live output. Rows written
+ * before that fix still hold bank-scoped ids and are not repairable after the
+ * fact — treat their overlapCount as unmeasured, not as zero.
+ *
+ * MemoryLabSessionTrace has used the real dedupHash since it was built, so
+ * per-record write/reuse analysis is exact from SESSION_MEMORY_TRACE data
+ * onward — see docs/memory-lab/ARCHITECTURE.md §Known limitations.
  */
 import { prisma } from "@/lib/db/prisma";
 

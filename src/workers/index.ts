@@ -9,11 +9,12 @@
 import "dotenv/config";
 
 import { Worker, type Job } from "bullmq";
-import { bullConnection, enqueueRun, RESEARCH_QUEUE } from "@/lib/jobs/queue";
+import { bullConnection, RESEARCH_QUEUE } from "@/lib/jobs/queue";
 import { env, hasActiveProviderKey } from "@/lib/utils/env";
 import { logger } from "@/lib/utils/logger";
 import { runSession } from "@/lib/agents/core/harness";
-import { findStaleSessions } from "@/lib/agents/core/resume";
+import { assertWorkerPreflight } from "@/workers/preflight";
+import { scanForStaleSessions } from "@/workers/stale-scan";
 
 async function processJob(job: Job<{ runId: string; reason?: string }>) {
   const { runId, reason } = job.data;
@@ -23,6 +24,12 @@ async function processJob(job: Job<{ runId: string; reason?: string }>) {
 
 async function bootstrap() {
   const cfg = env();
+
+  // Before anything is claimed from the queue. A keyless worker takes jobs it
+  // cannot possibly finish and buries the misconfiguration inside a
+  // `completed_with_limit` run — see workers/preflight.ts.
+  assertWorkerPreflight();
+
   logger.info(
     {
       concurrency: cfg.RESEARCH_WORKER_CONCURRENCY,
@@ -37,21 +44,10 @@ async function bootstrap() {
   // Resume any stale sessions immediately on boot, and then periodically. The
   // periodic scan catches sessions whose worker died after this one had
   // already booted — durability is the whole point of this harness.
-  async function scanForStale(label: string) {
-    try {
-      const stale = await findStaleSessions();
-      for (const s of stale) {
-        await enqueueRun({ runId: s.runId, reason: `resume:${label}` });
-        logger.info({ runId: s.runId, label }, "resumed stale session");
-      }
-    } catch (err) {
-      logger.error({ err, label }, "stale session scan failed");
-    }
-  }
-  await scanForStale("boot");
+  await scanForStaleSessions("boot");
   const staleScanIntervalMs = Math.max(30_000, Math.floor(cfg.RESEARCH_STALE_SESSION_AGE_MS / 3));
   const staleScanTimer = setInterval(() => {
-    void scanForStale("periodic");
+    void scanForStaleSessions("periodic");
   }, staleScanIntervalMs);
   // Don't keep the event loop alive solely for this timer.
   staleScanTimer.unref?.();

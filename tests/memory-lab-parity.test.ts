@@ -75,9 +75,17 @@ describe("Memory Lab — compareRecallResults (pure)", () => {
     expect(result.jaccard).not.toBeCloseTo(1 / 2);
   });
 
-  it("both empty: defined as jaccard=1 (perfect agreement on 'nothing')", () => {
+  it("both empty: jaccard is NULL, not 1 — neither side retrieved anything, so there is nothing to agree about", () => {
+    // This used to be defined as 1 ("perfect agreement on 'nothing'"), which
+    // meant a query where retrieval collapsed entirely contributed a perfect
+    // score, and a run where EVERY query collapsed reported B0_PARITY_PASS.
     const result = compareRecallResults("q", { items: [], latencyMs: 5 }, { items: [], latencyMs: 5 });
-    expect(result.jaccard).toBe(1);
+    expect(result.jaccard).toBeNull();
+  });
+
+  it("one side empty is still a real, scoreable disagreement — only both-empty is unmeasurable", () => {
+    const result = compareRecallResults("q", { items: [item("1")], latencyMs: 5 }, { items: [], latencyMs: 5 });
+    expect(result.jaccard).toBe(0);
   });
 
   it("detects a rank difference when the same id appears at a different position", () => {
@@ -125,6 +133,62 @@ describe("Memory Lab — runB0ParityCheck (live-provider orchestration)", () => 
 
     expect(report.verdict).toBe("B0_PARITY_PASS");
     expect(report.meanJaccard).toBe(1);
+  });
+
+  /**
+   * Found 2026-08-30. getStats() catches every error and returns
+   * `{ providerName }` with totalRecords undefined; `?? 0` turned "we could
+   * not ask" into "it contains nothing", and the BLOCKED_NO_HINDSIGHT_INDEX
+   * text then asserted that B had never been paid-seeded and told the reader
+   * to run a paid seed script. Hindsight being unreachable for ten seconds
+   * produced that same instruction against a possibly-full bank.
+   */
+  it("returns BLOCKED_STATS_UNAVAILABLE, not BLOCKED_NO_HINDSIGHT_INDEX, when B's stats call failed", async () => {
+    const providerA = { recall: vi.fn(), getStats: vi.fn() } as never;
+    // Exactly what HindsightResearchMemoryProvider.getStats() returns from its catch.
+    const providerB = { recall: vi.fn(), getStats: vi.fn().mockResolvedValue({ providerName: "hindsight" }) } as never;
+
+    const report = await runB0ParityCheck(providerA, providerB, ["q1"]);
+
+    expect(report.verdict).toBe("BLOCKED_STATS_UNAVAILABLE");
+    expect(report.bIndexedRecords).toBeNull(); // not 0 — 0 is an answer, this is the absence of one
+    expect(report.reasoning).toContain("Do NOT re-seed");
+    expect((providerB as { recall: ReturnType<typeof vi.fn> }).recall).not.toHaveBeenCalled();
+  });
+
+  it("returns BLOCKED_NO_RETRIEVAL when every query came back empty on BOTH sides — total collapse is not agreement", async () => {
+    const empty = { items: [], latencyMs: 5, empty: true };
+    const providerA = { recall: vi.fn().mockResolvedValue(empty), getStats: vi.fn() } as never;
+    const providerB = {
+      recall: vi.fn().mockResolvedValue(empty),
+      getStats: vi.fn().mockResolvedValue({ totalRecords: 42, providerName: "hindsight" }),
+    } as never;
+
+    const report = await runB0ParityCheck(providerA, providerB, ["q1", "q2"]);
+
+    // Before the fix each of these scored jaccard=1 and the run reported PASS.
+    expect(report.verdict).toBe("BLOCKED_NO_RETRIEVAL");
+    expect(report.meanJaccard).toBeNull();
+    expect(report.bothEmptyQueryCount).toBe(2);
+  });
+
+  it("excludes both-empty queries from meanJaccard instead of scoring them as agreement", async () => {
+    const nonEmpty = { items: [item("1")], latencyMs: 5, empty: false };
+    const empty = { items: [], latencyMs: 5, empty: true };
+    const providerA = { recall: vi.fn().mockResolvedValueOnce(nonEmpty).mockResolvedValueOnce(empty), getStats: vi.fn() } as never;
+    const providerB = {
+      recall: vi.fn().mockResolvedValueOnce({ items: [item("2")], latencyMs: 5, empty: false }).mockResolvedValueOnce(empty),
+      getStats: vi.fn().mockResolvedValue({ totalRecords: 42, providerName: "hindsight" }),
+    } as never;
+
+    const report = await runB0ParityCheck(providerA, providerB, ["q1", "q2"]);
+
+    // q1 disagrees completely (0), q2 is unmeasurable. Mean over the one
+    // scored query is 0 — averaging the old vacuous 1.0 in gave 0.5 and turned
+    // a total miss into "half agreement".
+    expect(report.meanJaccard).toBe(0);
+    expect(report.bothEmptyQueryCount).toBe(1);
+    expect(report.verdict).toBe("B0_PARITY_FAIL");
   });
 
   it("reaches B0_PARITY_FAIL when B's index is populated but results diverge heavily", async () => {

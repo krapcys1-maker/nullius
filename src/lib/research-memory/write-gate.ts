@@ -76,6 +76,31 @@ export function validateWriteGate(record: MemoryRecordInput): WriteGateResult {
         `A source describing itself is a claim — store it as OPEN_QUESTION or with an honest class.`,
     };
   }
+  // A bucket named NEGATIVE_EVIDENCE must contain evidence, by the same rule
+  // and for a stronger reason than VERIFIED_EVIDENCE above.
+  //
+  // Until now this bucket asked only for a reopenCondition, so a refutation
+  // resting on nothing but an unread abstract (PAPER_CLAIM) or a README
+  // (REPO_CLAIM) was stored as NEGATIVE_EVIDENCE and handed to every later run
+  // under the prompt heading "PRIOR NEGATIVE RESULTS" — the strongest
+  // suppression signal in the block. The asymmetry matters: a wrong positive
+  // costs a run that checks and finds nothing, while a wrong negative stops
+  // the check from ever being made again. The cheaper error is the one that
+  // gets looked at.
+  //
+  // A sourced-but-unverified refutation is not deleted, it is relabelled:
+  // pipeline-bridge.ts routes it to SOURCE_CLAIM, the same destination the
+  // positive side already uses for "a source says so, nobody checked".
+  if (record.memoryType === "NEGATIVE_EVIDENCE" && !VERIFYING_CLASSES.has(record.epistemicStatus ?? "")) {
+    return {
+      allowed: false,
+      reason:
+        `NEGATIVE_EVIDENCE requires an epistemic class that actually verifies ` +
+        `(${[...VERIFYING_CLASSES].join(", ")}); got "${record.epistemicStatus ?? "none"}". ` +
+        `A source arguing against a claim is a claim — store it as SOURCE_CLAIM or OPEN_QUESTION. ` +
+        `A negative that nobody checked suppresses future work on the strength of an assertion.`,
+    };
+  }
   if (record.memoryType === "REJECTED_HYPOTHESIS" && !record.rejectionReason?.trim()) {
     return { allowed: false, reason: "REJECTED_HYPOTHESIS requires a non-empty rejectionReason" };
   }

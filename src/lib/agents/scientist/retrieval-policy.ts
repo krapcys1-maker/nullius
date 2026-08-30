@@ -56,8 +56,47 @@ export function isLikelyBiomedical(run: { domain?: string | null; constraints?: 
   return BIOMEDICAL_DOMAIN_KEYWORDS.some((kw) => domainText.includes(kw));
 }
 
-const BIOMEDICAL_WEIGHTS: Partial<Record<SourceId, number>> = { pubmed: 0.5, openalex: 0.3, crossref: 0.2 };
-const GENERAL_WEIGHTS: Partial<Record<SourceId, number>> = { pubmed: 0.15, openalex: 0.5, crossref: 0.35 };
+/**
+ * Every SourceId needs a weight here, and the type must force that.
+ *
+ * These were `Partial<Record<SourceId, number>>` covering only the three
+ * literature indexes, with the allocator falling back to `weights[id] ?? 1`.
+ * That default is 2x the largest explicit weight and 6.7x the smallest, so any
+ * unweighted provider silently outranked every weighted one: enabling github
+ * on a general-domain run gave it 1/(1+0.15+0.5+0.35) = 50% of maxSources,
+ * and enabling all four unweighted providers left the three literature indexes
+ * sharing 20% between them.
+ *
+ * Invisible to tsc because Partial makes every key optional, and invisible to
+ * the tests because tests/retrieval-policy.test.ts declares its own
+ * three-element provider list and never allocates to any other.
+ *
+ * Now a total Record: adding a SourceId without a weight is a compile error,
+ * which is the only reliable way to keep this in step with the registry.
+ */
+const BIOMEDICAL_WEIGHTS: Record<SourceId, number> = {
+  pubmed: 0.5,
+  openalex: 0.3,
+  crossref: 0.2,
+  // Domain sources: valuable when the goal calls for them, but they answer a
+  // narrower question than a literature index and must not crowd one out.
+  chembl: 0.25,
+  uniprot: 0.25,
+  alphafold: 0.15,
+  // Code hosts answer "does an implementation exist", which is a different
+  // question from "what has been measured". Weighted to earn a real share
+  // without dominating: it is the only source that can reach CODE_VERIFIED.
+  github: 0.35,
+};
+const GENERAL_WEIGHTS: Record<SourceId, number> = {
+  pubmed: 0.15,
+  openalex: 0.5,
+  crossref: 0.35,
+  chembl: 0.1,
+  uniprot: 0.1,
+  alphafold: 0.05,
+  github: 0.4,
+};
 
 /**
  * Splits `totalBudget` slots across `enabledSources` proportionally to their
@@ -76,9 +115,11 @@ export function allocateSourceQuotas(
   if (enabledSources.length === 0 || totalBudget <= 0) return result;
 
   const weights = biomedical ? BIOMEDICAL_WEIGHTS : GENERAL_WEIGHTS;
-  const weightSum = enabledSources.reduce((s, id) => s + (weights[id] ?? 1), 0) || enabledSources.length;
+  // No `?? 1` fallback: the tables are total, so a missing weight is now a
+  // compile error rather than a silent 2x-6.7x boost.
+  const weightSum = enabledSources.reduce((s, id) => s + weights[id], 0) || enabledSources.length;
 
-  const exact = enabledSources.map((id) => ({ id, value: (totalBudget * (weights[id] ?? 1)) / weightSum }));
+  const exact = enabledSources.map((id) => ({ id, value: (totalBudget * weights[id]) / weightSum }));
   let allocated = 0;
   for (const e of exact) {
     result[e.id] = Math.floor(e.value);

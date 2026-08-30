@@ -31,6 +31,26 @@ export interface RetryOptions {
   expectOk?: boolean;
 }
 
+/**
+ * Marks the errors the retry loop must not retry.
+ *
+ * The expectOk branch below already said, in a comment, that a 4xx "is not a
+ * transient condition and must not be retried" — and then threw from inside
+ * the `try`, so its own `catch` retried it anyway. Observed directly: one
+ * GitHub 403 ("API rate limit exceeded") produced three requests, 1.8s apart,
+ * spending three of the ten requests per minute we were already out of. The
+ * comment described the intended behaviour; the control flow did the opposite.
+ *
+ * 429 and 5xx keep their own retry path above and are unaffected.
+ */
+class NonRetryableHttpError extends Error {
+  readonly retryable = false;
+}
+
+function isRetryable(err: unknown): boolean {
+  return !(err instanceof NonRetryableHttpError);
+}
+
 export async function fetchWithRetry(
   url: string,
   init: RequestInit = {},
@@ -77,15 +97,17 @@ export async function fetchWithRetry(
         // 4xx is the provider telling us it did not answer the question. It is
         // not a transient condition and must not be retried, but it must reach
         // the caller's catch so it lands in `failures` rather than becoming an
-        // empty result set.
-        throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 200)}`);
+        // empty result set. NonRetryableHttpError is what makes the first half
+        // of that sentence true — thrown as a plain Error, it was caught below
+        // and retried like a network blip.
+        throw new NonRetryableHttpError(`HTTP ${res.status} from ${url}: ${text.slice(0, 200)}`);
       }
       return res;
     } catch (err) {
       clearTimeout(timer);
       lastErr = err;
       logger.warn({ err: String(err), url, attempt }, "http retry");
-      if (attempt < maxAttempts) {
+      if (isRetryable(err) && attempt < maxAttempts) {
         await sleep(baseDelayMs * Math.pow(2, attempt - 1));
         continue;
       }

@@ -39,6 +39,22 @@ export async function pubmedSearch(input: SourceSearchInput): Promise<SourceSear
     const url = `${BASE}/esearch.fcgi?${qs({ ...commonParams(), term, retmax: String(limit), retmode: "json", sort: "relevance" })}`;
     const res = await fetchWithRetry(url, { method: "GET" }, { acceptHeader: "application/json" });
     const json = (await res.json()) as any;
+    // NCBI reports its own failures INSIDE a 200 response:
+    //   {"esearchresult":{"ERROR":"Search Backend failed: ..."}}
+    // and, for malformed requests, {"error":"..."} at the top level. No status
+    // check can see either. `idlist` is then absent, `pmids` is [], and the
+    // adapter returned {documents: [], failures: []} — the same shape as a
+    // genuine "this query has no hits". That is the exact conflation
+    // fetchWithRetry's expectOk default exists to prevent, arriving one layer
+    // further in: a backend error recorded as a searched-and-found-nothing.
+    const esearchError = json?.esearchresult?.ERROR ?? json?.error;
+    if (esearchError) {
+      failures.push({
+        source: "pubmed.esearch",
+        message: `NCBI returned an error in a 200 response: ${String(esearchError).slice(0, 200)}`,
+      });
+      return { documents, failures };
+    }
     pmids = (json?.esearchresult?.idlist ?? []) as string[];
   } catch (err) {
     failures.push({ source: "pubmed.esearch", message: err instanceof Error ? err.message : String(err) });

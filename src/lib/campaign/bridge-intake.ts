@@ -79,14 +79,26 @@ export interface IntakeGateInput {
  * further gates once one fails (later gates are moot if the request is
  * already blocked), but always returns the full list attempted so far for
  * a legible audit trail, plus the specific `blockedBy` gate.
+ *
+ * A gate that could not be evaluated is recorded UNCHECKED, never PASS, and
+ * any UNCHECKED gate downgrades the whole result to READY_NEEDS_REVIEW. The
+ * two gates this affects are exactly the two that need fields AAMR's real
+ * published requests do not carry, so the previous behavior meant the request
+ * shape ResearchOS actually receives could reach `ready: true` with the
+ * DO_NOT_REDISCOVER check never run — a full paid run launchable against a
+ * mechanism sitting in the do-not-repeat ledger, with an audit trail saying
+ * every gate passed.
  */
 export function evaluateIntakeGates(input: IntakeGateInput): IntakeResult {
   const gates: IntakeGateResult[] = [];
+  const uncheckedGates = () => gates.filter((g) => g.status === "UNCHECKED").map((g) => g.gate);
   const fail = (gate: IntakeGateResult["gate"], reason: string): IntakeResult => {
-    gates.push({ gate, passed: false, reason });
-    return { ready: false, gates, blockedBy: gate };
+    gates.push({ gate, status: "FAIL", reason });
+    return { ready: false, readiness: "BLOCKED", gates, uncheckedGates: uncheckedGates(), blockedBy: gate };
   };
-  const pass = (gate: IntakeGateResult["gate"], reason: string) => gates.push({ gate, passed: true, reason });
+  const pass = (gate: IntakeGateResult["gate"], reason: string) => gates.push({ gate, status: "PASS", reason });
+  /** Could not be evaluated from the data available — the honest third state. */
+  const unchecked = (gate: IntakeGateResult["gate"], reason: string) => gates.push({ gate, status: "UNCHECKED", reason });
 
   // 1. SCHEMA_VALID — by the time this function is called the request was
   // already successfully parsed by parseResearchRequestFile(), so this
@@ -147,11 +159,12 @@ export function evaluateIntakeGates(input: IntakeGateInput): IntakeResult {
     }
     pass("NOT_DO_NOT_REDISCOVER", "no DO_NOT_REDISCOVER match");
   } else {
-    // Recorded as passed-with-caveat rather than silently skipped, so the
-    // audit trail shows this was a real limitation, not an oversight; a
-    // human/LLM reviewer should still apply judgment before this request
-    // is acted on.
-    pass("NOT_DO_NOT_REDISCOVER", "request has no atomicMechanism field — could not be checked structurally; needs human/LLM review before acting");
+    // UNCHECKED, not PASS. This was "passed-with-caveat", with the caveat
+    // living only in this string — and this is the gate whose entire purpose
+    // is refusing to re-research a settled mechanism. AAMR's real published
+    // requests carry the atomic mechanism in prose in the linked .md, not in
+    // the contract JSON, so this branch is the normal path, not an edge case.
+    unchecked("NOT_DO_NOT_REDISCOVER", "request has no atomicMechanism field — could not be checked structurally; needs human/LLM review before acting");
   }
 
   if (input.request.requiredCapabilities && input.request.requiredCapabilities.length > 0) {
@@ -161,7 +174,7 @@ export function evaluateIntakeGates(input: IntakeGateInput): IntakeResult {
     }
     pass("TESTABILITY_COMPATIBLE", capCheck.reason);
   } else {
-    pass("TESTABILITY_COMPATIBLE", "request has no requiredCapabilities field — could not be checked structurally; needs human/LLM review before acting");
+    unchecked("TESTABILITY_COMPATIBLE", "request has no requiredCapabilities field — could not be checked structurally; needs human/LLM review before acting");
   }
 
   // 9. BUDGET_AVAILABLE
@@ -176,7 +189,14 @@ export function evaluateIntakeGates(input: IntakeGateInput): IntakeResult {
   }
   pass("NO_ACTIVE_CONFLICTING_RUN", "no active or queued run");
 
-  return { ready: true, gates, blockedBy: null };
+  const unevaluated = uncheckedGates();
+  return {
+    ready: unevaluated.length === 0,
+    readiness: unevaluated.length === 0 ? "READY" : "READY_NEEDS_REVIEW",
+    gates,
+    uncheckedGates: unevaluated,
+    blockedBy: null,
+  };
 }
 
 export interface ContractDiffSummary {

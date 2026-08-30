@@ -15,29 +15,42 @@ import { hasReadableContent, maxEvidenceClassForSource, meetsClass } from "@/lib
  * the downgrade is enforced in code. These tests exercise the enforcement.
  */
 
-const { runAgentJsonMock, createdEvidence, emitEventMock } = vi.hoisted(() => ({
+const { runAgentJsonMock, createdEvidence, emitEventMock, inspectRepositoryMock, githubSources } = vi.hoisted(() => ({
   runAgentJsonMock: vi.fn(),
   createdEvidence: [] as any[],
   emitEventMock: vi.fn().mockResolvedValue(undefined),
+  inspectRepositoryMock: vi.fn(),
+  githubSources: [] as any[],
 }));
+
+const LITERATURE_SOURCES = [
+  // [0] title only — exactly the BRIDGE shape from the real run.
+  { id: "src-titleonly", title: "BRIDGE: Quantized Inter-Document Graph With Personalized PageRank", abstract: null, sourceType: "crossref", year: 2026, doi: "10.1109/x", pmid: null, url: null },
+  // [1] real content we actually hold.
+  { id: "src-full", title: "A paper we really read", abstract: "x".repeat(400), sourceType: "openalex", year: 2025, doi: null, pmid: null, url: null },
+];
 
 vi.mock("@/lib/db/prisma", () => ({
   prisma: {
     hypothesis: {
       findMany: vi.fn().mockResolvedValue([
-        { id: "h1", title: "H", summary: "s", mechanism: "m", overallScore: 0.5, noveltyScore: 0.5, feasibilityScore: 0.5, impactScore: 0.5, confidenceScore: 0.5 },
+        { id: "h1", title: "H", summary: "s", mechanism: "personalized pagerank over an entity graph", overallScore: 0.5, noveltyScore: 0.5, feasibilityScore: 0.5, impactScore: 0.5, confidenceScore: 0.5 },
       ]),
       findUnique: vi.fn().mockResolvedValue({ id: "h1", noveltyScore: 0.5, feasibilityScore: 0.5, impactScore: 0.5, confidenceScore: 0.5 }),
       update: vi.fn().mockResolvedValue({}),
     },
     sourceDocument: {
-      findMany: vi.fn().mockResolvedValue([
-        // [0] title only — exactly the BRIDGE shape from the real run.
-        { id: "src-titleonly", title: "BRIDGE: Quantized Inter-Document Graph With Personalized PageRank", abstract: null, sourceType: "crossref", year: 2026, doi: "10.1109/x", pmid: null },
-        // [1] real content we actually hold.
-        { id: "src-full", title: "A paper we really read", abstract: "x".repeat(400), sourceType: "openalex", year: 2025, doi: null, pmid: null },
-      ]),
+      // Two different queries reach this delegate: the prompt corpus
+      // (`take: 30`, every provider) and the code-inspection candidate list
+      // (`where.sourceType === "github"`, no take). They are answered
+      // separately because the second is the one the inspection path depends
+      // on, and collapsing them would hide which query actually ran.
+      findMany: vi.fn(async (args: any) =>
+        args?.where?.sourceType === "github" ? githubSources : LITERATURE_SOURCES,
+      ),
     },
+    // Repositories opened by earlier verification passes in this run.
+    agentTask: { findMany: vi.fn().mockResolvedValue([]) },
     evidence: {
       create: vi.fn(async (args: any) => {
         createdEvidence.push(args.data);
@@ -50,6 +63,15 @@ vi.mock("@/lib/models/router", () => ({ ModelRouter: { for: vi.fn().mockReturnVa
 vi.mock("@/lib/agents/core/prompt", () => ({ runAgentJson: runAgentJsonMock }));
 vi.mock("@/lib/agents/core/memory", () => ({ writeMemory: vi.fn().mockResolvedValue(undefined) }));
 vi.mock("@/lib/agents/core/events", () => ({ emitEvent: emitEventMock }));
+// Only the network boundary is replaced. repoFullNameOf and
+// selectReposForInspection stay real, because the selection → inspection →
+// persistence wiring is exactly what has no coverage: the run must resolve a
+// stored SourceDocument to the same "owner/name" the inspection reports back,
+// and a mock of the selector would assume the thing under test.
+vi.mock("@/lib/sources/code-inspection", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/sources/code-inspection")>()),
+  inspectRepository: inspectRepositoryMock,
+}));
 
 import { runVerification } from "@/lib/agents/scientist/verification";
 
@@ -57,9 +79,9 @@ function modelClaims(claims: any[]) {
   runAgentJsonMock.mockResolvedValue({ data: { perHypothesis: [{ hypothesisId: "h1", claims }] } });
 }
 
-async function run() {
+async function run(constraints: unknown = null) {
   return runVerification({
-    run: { id: "r1", researchGoal: "g", normalizedGoal: null } as any,
+    run: { id: "r1", researchGoal: "g", normalizedGoal: null, constraints } as any,
     session: { id: "s1" } as any,
     task: { id: "t1", runId: "r1", sessionId: "s1" },
     signal: new AbortController().signal,
@@ -69,6 +91,8 @@ async function run() {
 beforeEach(() => {
   createdEvidence.length = 0;
   emitEventMock.mockClear();
+  inspectRepositoryMock.mockReset();
+  githubSources.length = 0;
 });
 
 describe("content-availability classification", () => {
@@ -178,5 +202,143 @@ describe("verification downgrades claims against unread sources", () => {
     // The source we did read must not be marked.
     const readSectionIdx = prompt.indexOf("A paper we really read");
     expect(prompt.slice(readSectionIdx, readSectionIdx + 200)).not.toContain("NO CONTENT RETRIEVED");
+  });
+});
+
+/**
+ * The code-inspection block inside runVerification is the ONLY path from
+ * REPO_CLAIM to CODE_VERIFIED, and until now no test entered it: every call to
+ * runVerification in this file passed a run with no `constraints`, so
+ * `needsCodeEvidence` was false and the whole block was skipped. `grep -rn
+ * codeInspections tests/` returned nothing. Selection, vocabulary derivation,
+ * the repo-name round trip and the durable `codeInspections` record were all
+ * unexercised — which is precisely where run cmtff3izu lost an inspection it
+ * had actually performed.
+ */
+describe("code inspection: the only path from REPO_CLAIM to CODE_VERIFIED", () => {
+  const CODE_RUN_CONSTRAINTS = {
+    requiredEvidenceClasses: ["CODE_VERIFIED"],
+    retrievalPlan: { queries: ["personalized pagerank retrieval", "multi-anchor graph memory"] },
+  };
+
+  const inspectionOf = (repo: string) => ({
+    repo,
+    outcome: "CODE_VERIFIED" as const,
+    filesEnumerated: 42,
+    filesExamined: ["src/rrf_fusion.py"],
+    matches: [
+      {
+        file: "src/rrf_fusion.py",
+        line: 22,
+        symbol: "run_ppr",
+        matchedTerm: "personalized pagerank",
+        snippet: "graph.personalized_pagerank(seeds)",
+        snippetLine: "    graph.personalized_pagerank(seeds)",
+        inComment: false,
+      },
+    ],
+    artifacts: { config: [], evaluation: [], results: [] },
+    depth: "CODE_INSPECTED" as const,
+    searchedTerms: ["personalized pagerank"],
+    verdictReason: 'matched mechanism phrase "personalized pagerank" at src/rrf_fusion.py:22 in `run_ppr`',
+  });
+
+  it("inspects the run's github sources and records the result in the task output", async () => {
+    modelClaims([]);
+    githubSources.push({
+      id: "src-repo",
+      title: "owner/repo",
+      abstract: "A retrieval system using personalized pagerank over an entity graph.",
+      sourceType: "github",
+      url: "https://github.com/owner/repo",
+    });
+    inspectRepositoryMock.mockImplementation(async (repo: string) => inspectionOf(repo));
+
+    const result = await run(CODE_RUN_CONSTRAINTS);
+
+    // The durable record — not merely an event payload. This is what
+    // claim-ledger.ts reads back to promote a claim to CODE_VERIFIED.
+    expect(result.output.codeInspections, "the code-inspection block never ran").toHaveLength(1);
+    const [rec] = result.output.codeInspections;
+    expect(rec.repo).toBe("owner/repo");
+    expect(rec.outcome).toBe("CODE_VERIFIED");
+    expect(rec.depth).toBe("CODE_INSPECTED");
+    expect(rec.matches[0]).toMatchObject({ file: "src/rrf_fusion.py", line: 22, symbol: "run_ppr" });
+
+    // The repository name handed to the inspection must be the same
+    // "owner/name" the ledger later derives from the stored SourceDocument.
+    expect(inspectRepositoryMock).toHaveBeenCalledTimes(1);
+    expect(inspectRepositoryMock.mock.calls[0][0]).toBe("owner/repo");
+
+    // Searched with MECHANISM vocabulary from the retrieval plan, not the
+    // goal's own prose — validation run #3 searched code for "exactly".
+    const vocabulary = inspectRepositoryMock.mock.calls[0][1] as { phrases: string[]; terms: string[] };
+    expect(vocabulary.phrases.length + vocabulary.terms.length).toBeGreaterThan(0);
+    expect([...vocabulary.phrases, ...vocabulary.terms].join(" ").toLowerCase()).toContain("pagerank");
+  });
+
+  it("resolves the repository from the stored url, not only from a slug-shaped title", async () => {
+    // The ledger and the inspection must agree on "owner/name" or a
+    // successful inspection never reaches the claim it supports. A GitHub
+    // document whose title is the repo description rather than the slug is
+    // the ordinary case, and it must still resolve.
+    modelClaims([]);
+    githubSources.push({
+      id: "src-repo",
+      title: "SeCom: memory construction and retrieval for conversational agents",
+      abstract: "personalized pagerank retrieval over conversation memory",
+      sourceType: "github",
+      url: "https://github.com/microsoft/SeCom",
+    });
+    inspectRepositoryMock.mockImplementation(async (repo: string) => inspectionOf(repo));
+
+    const result = await run(CODE_RUN_CONSTRAINTS);
+
+    expect(inspectRepositoryMock.mock.calls[0][0]).toBe("microsoft/SeCom");
+    expect(result.output.codeInspections[0].repo).toBe("microsoft/SeCom");
+  });
+
+  it("a failed inspection is recorded as such, never as an empty success", async () => {
+    modelClaims([]);
+    githubSources.push({
+      id: "src-repo",
+      title: "owner/repo",
+      abstract: "personalized pagerank retrieval",
+      sourceType: "github",
+      url: "https://github.com/owner/repo",
+    });
+    inspectRepositoryMock.mockResolvedValue({
+      ...inspectionOf("owner/repo"),
+      outcome: "INSPECTION_FAILED",
+      depth: "REPO_FOUND",
+      matches: [],
+      failureReason: "repo metadata: HTTP 401: Bad credentials",
+    });
+
+    const result = await run(CODE_RUN_CONSTRAINTS);
+
+    expect(result.output.codeInspections).toHaveLength(1);
+    expect(result.output.codeInspections[0].outcome).toBe("INSPECTION_FAILED");
+    expect(result.output.codeInspections[0].failureReason).toContain("401");
+  });
+
+  it("does not inspect anything when the run never asked for code-grade evidence", async () => {
+    // The negative control. Without it the assertions above would also hold
+    // for a build that inspected on every run, and an ordinary literature run
+    // would silently pay for GitHub traffic it never needed.
+    modelClaims([]);
+    githubSources.push({
+      id: "src-repo",
+      title: "owner/repo",
+      abstract: "personalized pagerank retrieval",
+      sourceType: "github",
+      url: "https://github.com/owner/repo",
+    });
+    inspectRepositoryMock.mockImplementation(async (repo: string) => inspectionOf(repo));
+
+    const result = await run({ requiredEvidenceClasses: ["PAPER_CLAIM"] });
+
+    expect(result.output.codeInspections).toEqual([]);
+    expect(inspectRepositoryMock).not.toHaveBeenCalled();
   });
 });

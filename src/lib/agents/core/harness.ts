@@ -124,8 +124,14 @@ export async function runSession({ runId }: RunSessionOpts): Promise<void> {
       return;
     }
 
-    if (run.status === "cancelled" || run.status === "completed") {
-      logger.info({ runId, status: run.status }, "runSession: run already terminal");
+    // "paused" belongs here. pauseRun deliberately allows pausing a QUEUED run
+    // and returns 200, but this check did not recognise the state and the
+    // unconditional `status: "running"` update below then overwrote it. The
+    // user's pause vanished with no trace and the run spent money they had
+    // tried to stop. The service layer now also removes the job for the
+    // unclaimed case; this closes the claimed one.
+    if (run.status === "cancelled" || run.status === "completed" || run.status === "paused") {
+      logger.info({ runId, status: run.status }, "runSession: run already terminal or paused");
       return;
     }
 
@@ -475,7 +481,15 @@ export async function runSession({ runId }: RunSessionOpts): Promise<void> {
 
 async function ensureSession(run: ResearchRun): Promise<AgentSession> {
   const existing = await prisma.agentSession.findFirst({
-    where: { runId: run.id, status: { in: ["active", "paused"] } },
+    // "failed" belongs in this allow-list, and its absence was a budget hole.
+    //
+    // runSession's catch sets the session to `failed`, and the BullMQ job then
+    // retries (attempts: 3). A failed session was not reusable, so every retry
+    // minted a fresh one with iterationCount = 0 — maxIterations is enforced
+    // per session, so three retries bought three full iteration budgets, each
+    // paid for. Reusing it carries the count forward, which is what the limit
+    // is supposed to mean.
+    where: { runId: run.id, status: { in: ["active", "paused", "failed"] } },
     orderBy: { createdAt: "desc" },
   });
   if (existing) {

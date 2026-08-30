@@ -92,10 +92,43 @@ describe("filterByRelevance", () => {
     expect(result.topicTerms).toEqual([]);
   });
 
-  it("returns the matched terms for accepted and rejected documents alike (diagnostics)", () => {
-    const onTopic = doc({ title: "Agent memory retrieval for conversational systems" });
-    const result = filterByRelevance(AGENT_MEMORY_GOAL, [onTopic]);
-    expect(result.relevant).toEqual([onTopic]);
+  // Replaces a test called "returns the matched terms for accepted and
+  // rejected documents alike (diagnostics)" that was a verbatim duplicate of
+  // "accepts a document that genuinely overlaps…" above and never read
+  // `matchedTerms` at all. Its name could not be honoured either:
+  // RelevanceGateResult.relevant is a bare NormalizedDocument[], so there are
+  // no matched terms on the accepted side to return. What the gate does
+  // record is why it rejected something, and that is what is asserted here —
+  // a near miss has to name the terms it did share, or a threshold rejection
+  // is indistinguishable from a document with nothing in common at all.
+  it("names the terms a rejected document actually matched, so a near miss is diagnosable", () => {
+    const nearMiss = doc({
+      title: "Cache memory hierarchies in GPU rasterization",
+      abstract: "Tiling strategies for texture caches on discrete graphics hardware.",
+    });
+    const noOverlap = doc({
+      title: "Crystallography of perovskite thin films",
+      abstract: "Lattice parameters measured by X-ray diffraction.",
+    });
+
+    const result = filterByRelevance(AGENT_MEMORY_GOAL, [nearMiss, noOverlap]);
+
+    expect(result.relevant).toEqual([]);
+    expect(result.rejected).toHaveLength(2);
+
+    const nearMissRejection = result.rejected.find((r) => r.document === nearMiss)!;
+    // It shares "memory" with the goal and nothing else — one term, below the
+    // threshold of two. The diagnostic must say so rather than report zero.
+    expect(nearMissRejection.matchedTerms).toContain("memory");
+    expect(nearMissRejection.matchedTerms.length).toBeLessThan(MIN_OVERLAP_TERMS);
+
+    const noOverlapRejection = result.rejected.find((r) => r.document === noOverlap)!;
+    expect(noOverlapRejection.matchedTerms).toEqual([]);
+
+    // Every reported term must be one the gate was actually looking for.
+    for (const r of result.rejected) {
+      for (const t of r.matchedTerms) expect(result.topicTerms).toContain(t);
+    }
   });
 });
 

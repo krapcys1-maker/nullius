@@ -16,7 +16,8 @@
 import { createHash } from "node:crypto";
 import { prisma } from "@/lib/db/prisma";
 import { logger } from "@/lib/utils/logger";
-import type { RecallResult } from "@/lib/research-memory/types";
+import type { RecallResult, RecallResultItem } from "@/lib/research-memory/types";
+import { canonicalRecordId } from "@/lib/research-memory/dedup";
 import { isShadowModeEnabled, getDefaultBVariant } from "./config";
 import { createMemoryLabExperimentalProvider } from "./experimental-provider";
 import type { HindsightResearchMemoryProvider } from "@/lib/research-memory/hindsight-provider";
@@ -43,6 +44,28 @@ export interface ShadowCompareInput {
 }
 
 /**
+ * Thin, file-local alias — the trace.ts shape, and for the same reason.
+ *
+ * The ids logged here MUST be canonical dedupHash values, never Hindsight's
+ * own `record.id`: that id is bank-scoped (dedup.ts's own docblock, confirmed
+ * live), so Memory A's and Memory B's ids can never match even for
+ * byte-identical content. This file compared `record.id` on both sides, so
+ * every MemoryLabShadowLog row ever written recorded overlapCount 0, and
+ * analysis.ts's summarizeShadowOverlap() then classified essentially every
+ * query as HIGH_NOISE_DIFFERENCE / a rescue candidate — total disagreement
+ * reported as a finding, regardless of what the two banks actually returned.
+ * parity.ts and trace.ts were both fixed for this; this file was missed.
+ *
+ * Rows written BEFORE this fix still hold Hindsight ids and still read as
+ * zero overlap; they cannot be repaired after the fact, because the mapping
+ * from a bank-scoped id back to a canonical hash is not recoverable from the
+ * log. Treat any shadow log row predating this change as uninformative.
+ */
+function canonicalId(item: RecallResultItem): string {
+  return canonicalRecordId(item.record);
+}
+
+/**
  * The only function pipeline-bridge.ts calls. Always resolves, never
  * rejects — every internal failure (B unreachable, DB write failure,
  * anything) is caught and logged as a `MemoryLabShadowLog.errorB` row
@@ -53,7 +76,7 @@ export async function shadowCompareRecall(input: ShadowCompareInput): Promise<vo
   if (!isShadowModeEnabled()) return;
 
   const queryHash = createHash("sha256").update(input.query).digest("hex");
-  const aRecordIds = input.aResult.items.map((i) => i.record.id);
+  const aRecordIds = input.aResult.items.map(canonicalId);
   const t0 = Date.now();
 
   let bRecordIds: string[] = [];
@@ -64,7 +87,7 @@ export async function shadowCompareRecall(input: ShadowCompareInput): Promise<vo
     const provider = getShadowProvider();
     const bResult = await provider.recall(input.query);
     bLatencyMs = Date.now() - t0;
-    bRecordIds = bResult.items.map((i) => i.record.id);
+    bRecordIds = bResult.items.map(canonicalId);
   } catch (err) {
     bLatencyMs = Date.now() - t0;
     errorB = err instanceof Error ? err.message : String(err);

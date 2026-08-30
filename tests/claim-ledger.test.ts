@@ -51,7 +51,11 @@ async function fixture() {
   return { runId: run.id, hypothesisId: hyp.id };
 }
 
-async function addSource(runId: string, title: string, opts: { abstract?: string | null; type?: any } = {}) {
+async function addSource(
+  runId: string,
+  title: string,
+  opts: { abstract?: string | null; type?: any; url?: string } = {},
+) {
   return prisma.sourceDocument.create({
     data: {
       runId,
@@ -59,7 +63,24 @@ async function addSource(runId: string, title: string, opts: { abstract?: string
       title,
       authors: [],
       raw: {},
+      url: opts.url,
       abstract: opts.abstract === undefined ? LONG_ABSTRACT : opts.abstract,
+    },
+  });
+}
+
+/** Persists one verification pass's inspections exactly as runVerification does. */
+async function recordInspections(runId: string, codeInspections: { repo: string; depth: string }[]) {
+  const session = await prisma.agentSession.create({ data: { runId } });
+  return prisma.agentTask.create({
+    data: {
+      runId,
+      sessionId: session.id,
+      agentName: "VerificationAgent",
+      title: "verification",
+      description: "fixture",
+      status: "completed",
+      output: { codeInspections } as object,
     },
   });
 }
@@ -153,6 +174,65 @@ describe("claim ledger aggregates across sources", () => {
     const { runId, hypothesisId } = await fixture();
     const repo = await addSource(runId, "owner/repo", { type: "github" });
     await addEvidence(runId, hypothesisId, "the repo implements it", "supports", repo.id);
+
+    const ledger = await buildClaimLedger(runId);
+    expect(ledger.entries[0].bestEvidenceClass).toBe("REPO_CLAIM");
+  });
+
+  // The promotion itself was tested by handing a depth straight to
+  // maxEvidenceClassForSource(source, "CODE_INSPECTED"). Nothing tested the
+  // LOOKUP that has to connect the two halves in a real run:
+  // inspectionDepthByRepo() keys its map by the `repo` string a
+  // VerificationAgent task wrote into its own output, while buildClaimLedger
+  // derives its key with repoFullNameOf(source.url, source.title). Those are
+  // two independently-computed strings, and if they ever disagree the map
+  // lookup misses, every promotion silently fails, and the run reports "no
+  // code was read" for code it did read — which is exactly what run cmtff3izu
+  // (V13) did after inspecting a repository to BENCHMARK_FOUND. A test that
+  // passes the depth in by hand cannot see that, because it never performs
+  // the lookup.
+  it("promotes a claim to CODE_VERIFIED when this run actually inspected the cited repository", async () => {
+    const { runId, hypothesisId } = await fixture();
+    const repo = await addSource(runId, "owner/repo", {
+      type: "github",
+      url: "https://github.com/owner/repo",
+    });
+    await recordInspections(runId, [{ repo: "owner/repo", depth: "CODE_INSPECTED" }]);
+    await addEvidence(runId, hypothesisId, "the repo implements the mechanism", "supports", repo.id);
+
+    const ledger = await buildClaimLedger(runId);
+
+    expect(
+      ledger.entries[0].bestEvidenceClass,
+      "an inspection this run performed never reached the claim it supports",
+    ).toBe("CODE_VERIFIED");
+  });
+
+  it("does not promote when the inspected repo name and the stored source disagree", async () => {
+    // The failure mode the lookup can have. Same evidence, same depth, one
+    // key that does not match — and the claim must stay where an unopened
+    // repository leaves it rather than quietly inheriting another repo's
+    // inspection.
+    const { runId, hypothesisId } = await fixture();
+    const repo = await addSource(runId, "owner/repo", {
+      type: "github",
+      url: "https://github.com/owner/repo",
+    });
+    await recordInspections(runId, [{ repo: "someone-else/other-repo", depth: "CODE_INSPECTED" }]);
+    await addEvidence(runId, hypothesisId, "a claim about a repo nobody opened", "supports", repo.id);
+
+    const ledger = await buildClaimLedger(runId);
+    expect(ledger.entries[0].bestEvidenceClass).toBe("REPO_CLAIM");
+  });
+
+  it("a shallow look (README only) still cannot promote past REPO_CLAIM", async () => {
+    const { runId, hypothesisId } = await fixture();
+    const repo = await addSource(runId, "owner/repo", {
+      type: "github",
+      url: "https://github.com/owner/repo",
+    });
+    await recordInspections(runId, [{ repo: "owner/repo", depth: "README_READ" }]);
+    await addEvidence(runId, hypothesisId, "the readme says it does this", "supports", repo.id);
 
     const ledger = await buildClaimLedger(runId);
     expect(ledger.entries[0].bestEvidenceClass).toBe("REPO_CLAIM");

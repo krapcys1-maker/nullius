@@ -222,15 +222,41 @@ export type IntakeGateName =
   | "BUDGET_AVAILABLE"
   | "NO_ACTIVE_CONFLICTING_RUN";
 
+/**
+ * Three states, not two.
+ *
+ * This was `passed: boolean`, and a gate that could not be evaluated at all
+ * was recorded as `passed: true` with the caveat only in the prose `reason`.
+ * Two of the ten gates are unevaluable for the exact request shape AAMR
+ * actually publishes (no `atomicMechanism`, no `requiredCapabilities`), so the
+ * audit trail for those requests read "10/10 gates passed" while the
+ * DO_NOT_REDISCOVER check — the one that exists to stop a paid run
+ * re-investigating a mechanism already settled in the ledger — had never run.
+ * An unevaluated gate is not a passed gate.
+ */
+export type IntakeGateStatus = "PASS" | "FAIL" | "UNCHECKED";
+
 export interface IntakeGateResult {
   gate: IntakeGateName;
-  passed: boolean;
+  status: IntakeGateStatus;
   reason: string;
 }
 
+/**
+ * READY: every gate was actually evaluated and every one passed.
+ * READY_NEEDS_REVIEW: nothing failed, but at least one gate could not be
+ *   evaluated — a human/LLM reviewer must close that gap before spending.
+ * BLOCKED: a gate failed.
+ */
+export type IntakeReadiness = "READY" | "READY_NEEDS_REVIEW" | "BLOCKED";
+
 export interface IntakeResult {
+  /** True ONLY for readiness === "READY". Deliberately conservative: an existing `if (result.ready)` caller must not treat an unchecked gate as a passed one. */
   ready: boolean;
+  readiness: IntakeReadiness;
   gates: IntakeGateResult[];
+  /** Gates that could not be evaluated from the available structured data. Non-empty implies READY_NEEDS_REVIEW (unless something also failed). */
+  uncheckedGates: IntakeGateName[];
   /** The first failed gate's name, if any — the blocking reason at a glance. */
   blockedBy: IntakeGateName | null;
 }

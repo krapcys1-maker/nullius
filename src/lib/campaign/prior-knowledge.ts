@@ -121,6 +121,15 @@ export function loadPriorKnowledge(bridgePath: string = AAMR_TO_RESEARCHOS_BRIDG
 }
 
 export type PriorKnowledgeVerdict =
+  /**
+   * The ledger could not be read, so no comparison happened at all.
+   *
+   * This case used to return NOVEL — the same verdict as "we checked every
+   * entry and this matches none of them". A missing file thereby certified
+   * originality, which is the one thing this module exists to stop: the
+   * absence of a comparison reported as the result of one.
+   */
+  | "UNKNOWN"
   /** Matches a settled entry that offers no reopen path — repeating it is waste. */
   | "LIKELY_DUPLICATE"
   /**
@@ -171,8 +180,18 @@ export function assessAgainstPriorKnowledge(
   prior: PriorKnowledge,
   minOverlap = 0.5,
 ): PriorKnowledgeAssessment {
-  if (!prior.available || prior.entries.length === 0) {
-    return { verdict: "NOVEL", rationale: "no prior-knowledge ledger was available to compare against" };
+  // "We could not look" and "we looked and found nothing" are different facts
+  // and must not share a verdict.
+  if (!prior.available) {
+    return {
+      verdict: "UNKNOWN",
+      rationale:
+        `no prior-knowledge ledger was available to compare against (${prior.reason ?? "reason not recorded"}), ` +
+        `so this proposal has not been checked against anything. Its novelty is unknown, not established.`,
+    };
+  }
+  if (prior.entries.length === 0) {
+    return { verdict: "NOVEL", rationale: "the ledger was read and holds no entries to compare against" };
   }
 
   let best: { entry: LedgerEntry; score: number } | null = null;
@@ -263,7 +282,22 @@ function redactSystemNames(text: string): string {
  * and reopen paths.
  */
 export function renderPriorKnowledgeBrief(prior: PriorKnowledge, maxEntries = 12): string {
-  if (!prior.available) return "";
+  // An unreadable ledger used to return "", making the generator prompt
+  // byte-identical to one produced where nothing has ever been settled — no
+  // marker, no trace, nothing for the run's own report to inherit. The
+  // generator then proposed against a blank slate and no one could tell
+  // afterwards whether the slate was blank or merely unread.
+  //
+  // `prior.reason` is deliberately NOT interpolated here: it carries the
+  // bridge filesystem path, and this string goes into a model prompt. The
+  // reason stays on the returned object for logs.
+  if (!prior.available) {
+    return [
+      "PRIOR KNOWLEDGE UNAVAILABLE — the tester's settled-work ledger could not be read on this run.",
+      "Nothing below has been checked against what is already settled or already refuted. Do not read the",
+      "absence of a warning here as evidence that a mechanism is untested; it is evidence of nothing.",
+    ].join("\n");
+  }
   const lines: string[] = [];
   const settled = prior.entries.filter((e) => ["DROP", "FAILED", "FAILED_REPLICATION"].includes(e.status));
   if (settled.length > 0) {
@@ -277,6 +311,12 @@ export function renderPriorKnowledgeBrief(prior: PriorKnowledge, maxEntries = 12
   if (open.length > 0) {
     lines.push("", "OPEN QUESTIONS the tester considers worth answering:");
     for (const g of open.slice(0, maxEntries)) lines.push(`- ${g.id} [${g.priority}]: ${g.title}`);
+  }
+  // Same distinction one level down: a ledger that was read and genuinely
+  // holds nothing must not render as the empty string either, or it becomes
+  // indistinguishable from the unavailable case above.
+  if (lines.length === 0) {
+    return "PRIOR KNOWLEDGE: the tester's ledger was read and currently records nothing settled and no open gaps.";
   }
   return redactSystemNames(lines.join("\n"));
 }

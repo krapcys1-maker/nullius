@@ -34,7 +34,18 @@ export interface QueryParityResult {
   aIds: string[];
   bIds: string[];
   overlapCount: number;
-  jaccard: number;
+  /**
+   * NULL when neither side returned anything.
+   *
+   * This used to be `union.size === 0 ? 1 : ...` — two empty results scored as
+   * perfect agreement. A query on which retrieval collapsed entirely therefore
+   * contributed 1.0 to meanJaccard, and a run where EVERY query collapsed
+   * scored 1.0 overall and reported B0_PARITY_PASS. Nothing had been
+   * retrieved, compared, or agreed on. Null instead of a number, so the
+   * absence of a measurement cannot be averaged into one; every rate computed
+   * from these results excludes nulls and counts them separately.
+   */
+  jaccard: number | null;
   rankDifferences: { id: string; rankA: number | null; rankB: number | null }[];
   aOnly: string[];
   bOnly: string[];
@@ -98,7 +109,7 @@ export function compareRecallResults(
     aIds,
     bIds,
     overlapCount,
-    jaccard: union.size === 0 ? 1 : overlapCount / union.size,
+    jaccard: union.size === 0 ? null : overlapCount / union.size,
     rankDifferences,
     aOnly: aIds.filter((id) => !bSet.has(id)),
     bOnly: bIds.filter((id) => !aSet.has(id)),
@@ -109,13 +120,33 @@ export function compareRecallResults(
   };
 }
 
-export type B0ParityVerdict = "B0_PARITY_PASS" | "B0_PARITY_FAIL" | "BLOCKED_NO_HINDSIGHT_INDEX";
+export type B0ParityVerdict =
+  | "B0_PARITY_PASS"
+  | "B0_PARITY_FAIL"
+  | "BLOCKED_NO_HINDSIGHT_INDEX"
+  /**
+   * B's index size could not be read at all. getStats() catches every error
+   * and returns `{ providerName }` with totalRecords undefined, so `?? 0` used
+   * to turn "we could not ask" into "it contains nothing" — and the
+   * BLOCKED_NO_HINDSIGHT_INDEX text then asserted why it was empty and told
+   * the reader to spend real money re-seeding a bank that may well be full.
+   */
+  | "BLOCKED_STATS_UNAVAILABLE"
+  /**
+   * Every query returned nothing on BOTH sides. Not agreement — no retrieval
+   * happened, so there is nothing to agree about.
+   */
+  | "BLOCKED_NO_RETRIEVAL";
 
 export interface B0ParityReport {
   verdict: B0ParityVerdict;
-  bIndexedRecords: number;
+  /** Null when B's stats call failed — distinct from 0, which means the bank answered and is empty. */
+  bIndexedRecords: number | null;
   perQuery: QueryParityResult[];
+  /** Mean over the queries that actually retrieved something on at least one side. Null when there were none. */
   meanJaccard: number | null;
+  /** Queries where both sides returned nothing, excluded from meanJaccard and reported here instead of being scored as agreement. */
+  bothEmptyQueryCount: number;
   reasoning: string;
 }
 
@@ -132,7 +163,27 @@ export async function runB0ParityCheck(
   queries: string[],
 ): Promise<B0ParityReport> {
   const bStats = await providerB.getStats();
-  const bIndexedRecords = bStats.totalRecords ?? 0;
+
+  // "We could not ask" is not "it is empty". getStats() swallows every error
+  // and returns totalRecords undefined; the old `?? 0` collapsed that into the
+  // BLOCKED_NO_HINDSIGHT_INDEX branch, whose text confidently explains that B
+  // was never paid-seeded and instructs the reader to run a paid seed script.
+  // Hindsight being unreachable for ten seconds produced that same sentence.
+  if (bStats.totalRecords === undefined) {
+    return {
+      verdict: "BLOCKED_STATS_UNAVAILABLE",
+      bIndexedRecords: null,
+      perQuery: [],
+      meanJaccard: null,
+      bothEmptyQueryCount: 0,
+      reasoning:
+        "Memory B's bank stats could not be read (getStats() reported no totalRecords — the call failed, see the MemoryOperation error row). " +
+        "This says nothing about how many records B holds: it may be fully seeded. Do NOT re-seed on the strength of this result; " +
+        "check that Hindsight is reachable at MEMORY_LAB_HINDSIGHT_BASE_URL and re-run.",
+    };
+  }
+
+  const bIndexedRecords = bStats.totalRecords;
 
   if (bIndexedRecords === 0) {
     return {
@@ -140,6 +191,7 @@ export async function runB0ParityCheck(
       bIndexedRecords,
       perQuery: [],
       meanJaccard: null,
+      bothEmptyQueryCount: 0,
       reasoning:
         "Memory B's Hindsight bank has 0 indexed records. Canonical-facts parity (sync.ts) is a separate, already-proven property — " +
         "this specifically means B has never been paid-seeded via provider.retain(), so there is nothing for it to retrieve yet. " +
@@ -153,18 +205,44 @@ export async function runB0ParityCheck(
     perQuery.push(compareRecallResults(query, aResult, bResult));
   }
 
-  const meanJaccard = perQuery.length ? perQuery.reduce((s, r) => s + r.jaccard, 0) / perQuery.length : null;
+  // Only queries where at least one side retrieved something can carry a
+  // score. A both-empty query is counted, not averaged — see
+  // QueryParityResult.jaccard.
+  const scored = perQuery.filter((r): r is QueryParityResult & { jaccard: number } => r.jaccard !== null);
+  const bothEmptyQueryCount = perQuery.length - scored.length;
+  const meanJaccard = scored.length ? scored.reduce((s, r) => s + r.jaccard, 0) / scored.length : null;
+
+  if (meanJaccard === null) {
+    return {
+      verdict: "BLOCKED_NO_RETRIEVAL",
+      bIndexedRecords,
+      perQuery,
+      meanJaccard: null,
+      bothEmptyQueryCount,
+      reasoning:
+        `Neither Memory A nor Memory B returned anything on any of the ${queries.length} queries ` +
+        `(${bothEmptyQueryCount} both-empty). Total retrieval collapse is not agreement — it used to score ` +
+        `meanJaccard=1.000 and report B0_PARITY_PASS. There is no parity result here, only a retrieval failure to investigate.`,
+    };
+  }
+
   // Non-determinism-aware threshold (contract §5: "nie wymagaj byte-identical
   // output, jeżeli provider jest niedeterministyczny") — a real, documented
   // number rather than an unexplained magic constant.
   const PARITY_JACCARD_THRESHOLD = 0.8;
-  const verdict: B0ParityVerdict = meanJaccard !== null && meanJaccard >= PARITY_JACCARD_THRESHOLD ? "B0_PARITY_PASS" : "B0_PARITY_FAIL";
+  const verdict: B0ParityVerdict = meanJaccard >= PARITY_JACCARD_THRESHOLD ? "B0_PARITY_PASS" : "B0_PARITY_FAIL";
 
   return {
     verdict,
     bIndexedRecords,
     perQuery,
     meanJaccard,
-    reasoning: `meanJaccard=${meanJaccard?.toFixed(3)} over ${queries.length} queries, threshold=${PARITY_JACCARD_THRESHOLD}`,
+    bothEmptyQueryCount,
+    reasoning:
+      `meanJaccard=${meanJaccard.toFixed(3)} over ${scored.length} scored queries of ${queries.length}, ` +
+      `threshold=${PARITY_JACCARD_THRESHOLD}` +
+      (bothEmptyQueryCount > 0
+        ? `; ${bothEmptyQueryCount} query/queries returned nothing on both sides and were excluded rather than scored as agreement`
+        : ""),
   };
 }

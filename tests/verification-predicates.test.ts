@@ -189,6 +189,100 @@ describe("verifyTask predicates", () => {
     await prisma.researchRun.deleteMany({ where: { id: iso.runId } });
   });
 
+  // [2026-08-30] The LiteratureRetrievalAgent predicate had no test at all —
+  // it is the one verifier whose behaviour was deliberately reversed (it used
+  // to return passed:true for an all-failed pass, on the reasoning that the
+  // failures were captured and the supervisor could decide), and nothing in
+  // the suite invoked it. The 39-call HTTP 401 pass that made two runs
+  // meaningless satisfies `toolCalls === toolFailures` exactly, so under the
+  // old rule it verified as a successful retrieval: the circuit breaker never
+  // tripped and the run went on to conclude things about a corpus it never
+  // retrieved. These two cases pin both sides of that branch.
+  it("LiteratureRetrievalAgent fails when every source call errored and nothing was stored", async () => {
+    const iso = await createIsolatedRun("isolated run: retrieval all-calls-failed case");
+    const task = await prisma.agentTask.create({
+      data: {
+        runId: iso.runId,
+        sessionId: iso.sessionId,
+        agentName: "LiteratureRetrievalAgent",
+        title: "retrieval-all-failed",
+        description: "retrieval-all-failed",
+        status: "running",
+        startedAt: new Date(),
+      },
+    });
+    // N calls, every one of them an error, and zero SourceDocuments — the
+    // shape logToolCall writes when a provider returns 401/403 for the whole
+    // pass. `error` non-null is what makes them failures.
+    for (let i = 0; i < 5; i++) {
+      await prisma.toolCall.create({
+        data: {
+          runId: iso.runId,
+          sessionId: iso.sessionId,
+          taskId: task.id,
+          agentName: "LiteratureRetrievalAgent",
+          toolName: "github_search",
+          input: { query: `q${i}` },
+          error: "HTTP 401: Bad credentials",
+        },
+      });
+    }
+    expect(await prisma.sourceDocument.count({ where: { runId: iso.runId } })).toBe(0);
+
+    const res = await verifyTask(iso.runId, task.id, "LiteratureRetrievalAgent");
+
+    expect(res.passed, "an all-failed retrieval pass must not verify as successful").toBe(false);
+    expect(res.reason).toContain("5");
+    expect(res.details).toMatchObject({ toolCalls: 5, toolFailures: 5 });
+
+    await prisma.researchRun.deleteMany({ where: { id: iso.runId } });
+  });
+
+  it("LiteratureRetrievalAgent still passes when some calls succeeded, even with no documents", async () => {
+    // The counterpart: this is what stops the assertion above from being true
+    // of any input at all. A pass where a provider answered — and genuinely
+    // had nothing to return — is not a failed pass.
+    const iso = await createIsolatedRun("isolated run: retrieval partial-failure case");
+    const task = await prisma.agentTask.create({
+      data: {
+        runId: iso.runId,
+        sessionId: iso.sessionId,
+        agentName: "LiteratureRetrievalAgent",
+        title: "retrieval-partial",
+        description: "retrieval-partial",
+        status: "running",
+        startedAt: new Date(),
+      },
+    });
+    await prisma.toolCall.create({
+      data: {
+        runId: iso.runId,
+        sessionId: iso.sessionId,
+        taskId: task.id,
+        agentName: "LiteratureRetrievalAgent",
+        toolName: "openalex_search",
+        input: { query: "ok" },
+        error: null,
+      },
+    });
+    await prisma.toolCall.create({
+      data: {
+        runId: iso.runId,
+        sessionId: iso.sessionId,
+        taskId: task.id,
+        agentName: "LiteratureRetrievalAgent",
+        toolName: "github_search",
+        input: { query: "boom" },
+        error: "HTTP 403: rate limited",
+      },
+    });
+
+    const res = await verifyTask(iso.runId, task.id, "LiteratureRetrievalAgent");
+    expect(res.passed).toBe(true);
+
+    await prisma.researchRun.deleteMany({ where: { id: iso.runId } });
+  });
+
   it("ReflectionAgent still fails when there are no hypotheses in the run at all", async () => {
     const iso = await createIsolatedRun("isolated run: reflection no-hypotheses case");
     const reflTask = await prisma.agentTask.create({

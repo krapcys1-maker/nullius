@@ -19,9 +19,35 @@ export async function alphafoldSearch(input: SourceSearchInput): Promise<SourceS
     .map((s) => s.trim().toUpperCase())
     .filter((s) => /^[A-Z][0-9][A-Z0-9]{3}[0-9]$|^[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2}$/.test(s) || /^[A-Z0-9]{6,10}$/.test(s));
   if (accessions.length === 0) {
+    // No network call was made at all. Returning a clean empty success here
+    // made the run record "AlphaFold: searched, 0 results" for a query this
+    // provider is structurally unable to search — AlphaFold DB is addressable
+    // only by UniProt accession, and a plan query is natural language. The
+    // provider then counted as covered, so nothing ever went looking for the
+    // accession that would have made it searchable.
+    failures.push({
+      source: "alphafold.query",
+      message:
+        `no UniProt accession found in the query, and AlphaFold DB can only be looked up by accession — ` +
+        `this query was never searched, which is not the same as finding nothing. ` +
+        `Query: "${input.query.slice(0, 120)}"`,
+    });
     return { documents, failures };
   }
-  for (const acc of accessions.slice(0, Math.min(input.limit ?? 5, 10))) {
+  const maxAccessions = Math.min(input.limit ?? 5, 10);
+  const looked = accessions.slice(0, maxAccessions);
+  if (looked.length < accessions.length) {
+    // The cut is silent otherwise: the caller asked about N proteins, got
+    // answers about the first 5, and had no way to tell the difference between
+    // "the rest have no AlphaFold entry" and "the rest were never requested".
+    failures.push({
+      source: "alphafold.truncated",
+      message:
+        `query named ${accessions.length} accessions; only the first ${looked.length} were looked up ` +
+        `(limit ${maxAccessions}). Not looked up: ${accessions.slice(maxAccessions).join(", ")}`,
+    });
+  }
+  for (const acc of looked) {
     try {
       const res = await fetchWithRetry(`${BASE}/${acc}`, { method: "GET" }, { acceptHeader: "application/json" });
       if (!res.ok) {

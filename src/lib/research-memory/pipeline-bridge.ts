@@ -259,10 +259,15 @@ function reopenConditionForRefutation(
   source: { url?: string | null; doi?: string | null; pmid?: string | null } | null | undefined,
 ): string {
   const id = source?.doi ? `doi:${source.doi}` : source?.pmid ? `pmid:${source.pmid}` : (source?.url ?? "an uncited source");
+  // Only the classes the write gate now admits into NEGATIVE_EVIDENCE appear
+  // here. The REPO_CLAIM/PAPER_CLAIM branches this function used to carry were
+  // removed with the gate change that made them unreachable — a refutation at
+  // those rungs is a SOURCE_CLAIM now, and a branch that can never fire is not
+  // a correct branch, it is an untested one.
   const needed =
-    refutingClass === "REPO_CLAIM"
-      ? "a code-level or measured source supporting the claim (CODE_VERIFIED or EXTERNAL_MEASURED), since this negative rests only on a repository describing itself"
-      : "a source at PAPER_CLAIM or above that supports the claim, or a measurement contradicting the cited one";
+    refutingClass === "CODE_VERIFIED" || refutingClass === "REPO_ARTIFACT_VERIFIED"
+      ? "code or a build artifact showing the opposite — this negative rests on code that was actually read, so a description of intent does not overturn it"
+      : "a measurement contradicting the cited one, at the same rung or above — this negative rests on a measurement, so an assertion does not overturn it";
   return `Reopen if ${needed}. This negative rests on ${id} (${refutingClass}).`;
 }
 
@@ -287,6 +292,22 @@ export interface RetainRunOutputsInput {
     supportType: string;
     claim: string;
     source?: { title?: string | null; doi?: string | null; pmid?: string | null; url?: string | null } | null;
+    /**
+     * The evidence class this row was actually established at, when the caller
+     * knows it. Optional and never invented here: without it, the class is
+     * inferred from the source's shape alone, which can only ever reach
+     * REPO_CLAIM/PAPER_CLAIM — "a source says so", not "somebody checked".
+     *
+     * ResearchOS already computes the real thing:
+     * `maxEvidenceClassForSource()` in agents/core/source-coverage.ts raises a
+     * GitHub source to CODE_VERIFIED once the code has actually been
+     * inspected. Nothing supplies it here yet, because Evidence has no
+     * evidence-class column, so meta-review.ts has none to pass. Until that
+     * exists, the class floor on NEGATIVE_EVIDENCE (write-gate.ts) means this
+     * pipeline writes zero negatives — which is the honest count: it has never
+     * produced a refutation anybody verified.
+     */
+    epistemicClass?: EpistemicStatus;
   }[];
   openQuestions: string[];
 }
@@ -343,50 +364,73 @@ export function buildRunOutputRecords(input: RetainRunOutputsInput): MemoryRecor
     // and would flood the bank — 113 of 214 evidence rows have no source.
     if (isUnverified && !hasSource) continue;
 
-    // The same rule, applied to the other side. A refutation with no source is
-    // not a refutation — it is the model asserting that something is false. It
-    // used to become NEGATIVE_EVIDENCE carrying epistemicStatus HYPOTHESIS,
-    // i.e. memory would tell a later run "a source argues against this" while
-    // recording that no source exists. `unsupported` was fixed here months
-    // earlier and `contradicts` was left as it was, because the whole history
-    // then held zero `contradicts` rows and the branch never fired. An
-    // unreachable path is not a correct path.
-    const refutedBySource = isRefuted && hasSource;
-    const negativeClass: EpistemicStatus = !hasSource ? "HYPOTHESIS" : isRepo ? "REPO_CLAIM" : "PAPER_CLAIM";
+    /**
+     * The class this row actually rests on. Derived from the source's shape
+     * unless the caller genuinely knows better and says so (see
+     * `epistemicClass` on the input type) — never invented here.
+     */
+    const evidenceClass: EpistemicStatus =
+      e.epistemicClass ?? (!hasSource ? "HYPOTHESIS" : isRepo ? "REPO_CLAIM" : "PAPER_CLAIM");
+    const isVerifiedClass = VERIFYING_EPISTEMIC_CLASSES.has(evidenceClass);
+
+    /**
+     * One rule, finally applied in all three directions.
+     *
+     * A row with NO source is the model asserting, not a source stating —
+     * whichever way it points. `unsupported` was dropped for this reason
+     * months ago and `contradicts` was fixed later; `supports` was left as it
+     * was and quietly became the worst of the three, because a sourceless
+     * "supports" was stored as SOURCE_CLAIM with sourceType PAPER and
+     * rendered to every later run under "PRIOR SOURCE CLAIMS (a source
+     * describing itself)". No source described anything. Nothing in that
+     * record was true except the claim text.
+     *
+     * A row WITH a source but no verification is a claim by that source, in
+     * either direction. The positive side has said so since 2026-08-26; the
+     * refuting side said "PRIOR NEGATIVE RESULTS" instead, which is a
+     * stronger assertion made on weaker evidence.
+     */
+    const memoryType: MemoryRecordInput["memoryType"] = !hasSource
+      ? "OPEN_QUESTION"
+      : isUnverified
+        ? "OPEN_QUESTION"
+        : isVerifiedClass
+          ? isPositive
+            ? "VERIFIED_EVIDENCE"
+            : "NEGATIVE_EVIDENCE"
+          : "SOURCE_CLAIM";
 
     records.push({
-      // A claim we looked for and could not support is an open question, not a
-      // refutation. Only a source arguing against it earns NEGATIVE_EVIDENCE.
-      memoryType: isPositive
-        ? // "supports" says a source backs the claim. It does not say anyone
-          // checked the source. Every positive this pipeline has ever written
-          // rested on a README or an abstract, and all 77 of them went into the
-          // bucket a later run reads as "PRIOR VERIFIED RESEARCH MEMORY".
-          VERIFYING_EPISTEMIC_CLASSES.has(negativeClass)
-          ? "VERIFIED_EVIDENCE"
-          : "SOURCE_CLAIM"
-        : refutedBySource
-          ? "NEGATIVE_EVIDENCE"
-          : "OPEN_QUESTION",
+      memoryType,
       content: isUnverified
         ? `Asserted but unverified against the sources searched: ${e.claim}`
-        : isRefuted && !hasSource
-          ? `Asserted to be false, but no source was cited for the refutation: ${e.claim}`
-          : e.claim,
-      sourceType: isRepo ? "REPOSITORY" : "PAPER",
+        : !hasSource
+          ? isPositive
+            ? `Asserted to be supported, but no source was cited: ${e.claim}`
+            : `Asserted to be false, but no source was cited for the refutation: ${e.claim}`
+          : isRefuted && !isVerifiedClass
+            ? // The heading a SOURCE_CLAIM renders under says "not verified"; it
+              // does not say which way the source points. Without this the
+              // refutation reads as support for the very claim it disputes.
+              `A cited source argues against this, but nothing beyond that source's own account was checked: ${e.claim}`
+            : e.claim,
+      // Do not claim paper-level provenance for something no paper backs, and
+      // do not name a source type at all when there is no source: a sourceless
+      // row used to be stored as sourceType PAPER, which is a fabricated fact
+      // about where it came from.
+      sourceType: hasSource ? (isRepo ? "REPOSITORY" : "PAPER") : "UNKNOWN",
       sourceId: e.source?.doi ?? e.source?.pmid ?? undefined,
       sourceUrl: e.source?.url ?? undefined,
       runId: input.runId,
       // Only the rows that actually became negatives need one, and only those
       // rows can produce an honest one — it is derived from the source the
       // refutation rests on, never generated.
-      reopenCondition: refutedBySource ? reopenConditionForRefutation(negativeClass, e.source) : undefined,
-      // Do not claim paper-level provenance for something no paper backs. A
-      // repository describing itself is REPO_CLAIM — validation run #4 stored
+      reopenCondition: memoryType === "NEGATIVE_EVIDENCE" ? reopenConditionForRefutation(evidenceClass, e.source) : undefined,
+      // A repository describing itself is REPO_CLAIM — validation run #4 stored
       // "INITE Brain provides bitemporal graph storage", sourced from a GitHub
       // README, as PAPER_CLAIM, while the same run's claim ledger correctly
       // called it REPO_CLAIM. One system, two answers for one claim.
-      epistemicStatus: negativeClass,
+      epistemicStatus: evidenceClass,
     });
   }
 

@@ -3,8 +3,9 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync, readFileSync, existsSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ResearchBridgeWatcher } from "@/lib/campaign/bridge-watcher";
+import { evaluateIntakeGates, type IntakeGateInput } from "@/lib/campaign/bridge-intake";
 import { AAMR_TO_RESEARCHOS_BRIDGE_PATH, RESEARCHOS_TO_AAMR_BRIDGE_PATH } from "@/lib/campaign/aamr-contract-reader";
-import type { BridgeEvent } from "@/lib/campaign/types";
+import type { AamrContract, BridgeEvent } from "@/lib/campaign/types";
 
 // Real filesystem, temp directories per test (never the real production
 // bridge folders — see the dedicated read-only describe block at the
@@ -635,6 +636,136 @@ describe("ResearchBridgeWatcher", () => {
       expect(events2.filter((e) => e.eventType === "AAMR_RESEARCH_REQUEST_READY")).toHaveLength(0);
       expect(events2.filter((e) => e.eventType === "RESEARCH_HANDOFF_PUBLISHED")).toHaveLength(0);
     });
+  });
+});
+
+/**
+ * Found 2026-08-30. A gate that could not be evaluated was recorded as
+ * `passed: true`, with the honesty confined to the prose `reason`, and
+ * evaluateIntakeGates then returned `ready: true`. Both gates that need
+ * fields AAMR's real published requests do not carry — atomicMechanism and
+ * requiredCapabilities — took that branch, so the request shape ResearchOS
+ * actually receives could be declared ready with the DO_NOT_REDISCOVER check
+ * never run: a full paid run launchable against a mechanism already sitting in
+ * the do-not-repeat ledger, above an audit trail saying every gate passed.
+ */
+describe("an unevaluated intake gate is not a passed gate", () => {
+  const contract: AamrContract = {
+    schemaVersion: "1",
+    generatedAt: new Date().toISOString(),
+    testabilityEnvelope: { entries: [{ capability: "retrieval", status: "CAN_TEST_NOW", reason: "tested category" }] },
+    openTestableGaps: [],
+    doNotRediscover: [{ mechanismId: "H", canonicalName: "Raw Provenance Expansion", aliases: ["verbatim fallback"], status: "DROP" }],
+    researchRequests: [],
+  };
+
+  const gateInput = (overrides: Partial<IntakeGateInput["request"]> = {}): IntakeGateInput => ({
+    request: { requestId: "req-1", status: "OPEN", description: "d", ...overrides },
+    contract,
+    contractStatus: "OK",
+    alreadyProcessedThisVersion: false,
+    mutatedAfterPublication: false,
+    activeRunCount: 0,
+    todaySpendUsd: 0,
+    budgetCapUsd: 2,
+  });
+
+  it("records UNCHECKED (not PASS) for the DO_NOT_REDISCOVER gate when the request carries no atomicMechanism", () => {
+    const result = evaluateIntakeGates(gateInput());
+
+    const dnr = result.gates.find((g) => g.gate === "NOT_DO_NOT_REDISCOVER")!;
+    expect(dnr.status).toBe("UNCHECKED");
+    expect(result.uncheckedGates).toContain("NOT_DO_NOT_REDISCOVER");
+    expect(result.uncheckedGates).toContain("TESTABILITY_COMPATIBLE");
+  });
+
+  it("downgrades the whole result to READY_NEEDS_REVIEW, and ready stays false", () => {
+    const result = evaluateIntakeGates(gateInput());
+
+    expect(result.readiness).toBe("READY_NEEDS_REVIEW");
+    expect(result.ready).toBe(false); // this was true, with nothing in the audit trail saying why it should not be
+    expect(result.blockedBy).toBeNull(); // nothing FAILED — this is not a block, it is an unfinished check
+  });
+
+  it("reaches plain READY only when every gate was actually evaluated", () => {
+    const result = evaluateIntakeGates(
+      gateInput({ atomicMechanism: "something entirely unrelated", requiredCapabilities: ["retrieval"] }),
+    );
+
+    expect(result.readiness).toBe("READY");
+    expect(result.ready).toBe(true);
+    expect(result.uncheckedGates).toEqual([]);
+    expect(result.gates.every((g) => g.status === "PASS")).toBe(true);
+  });
+
+  it("a real DO_NOT_REDISCOVER match still FAILS — the third state does not soften a genuine block", () => {
+    const result = evaluateIntakeGates(gateInput({ atomicMechanism: "verbatim fallback", requiredCapabilities: ["retrieval"] }));
+
+    expect(result.readiness).toBe("BLOCKED");
+    expect(result.blockedBy).toBe("NOT_DO_NOT_REDISCOVER");
+    expect(result.gates.find((g) => g.gate === "NOT_DO_NOT_REDISCOVER")!.status).toBe("FAIL");
+  });
+});
+
+describe("the watcher tells the Campaign Supervisor which kind of ready it is", () => {
+  let dirs: string[] = [];
+  let activeWatcher: ResearchBridgeWatcher | null = null;
+
+  afterEach(() => {
+    activeWatcher?.stop();
+    activeWatcher = null;
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+    dirs = [];
+  });
+
+  function freshDir(prefix: string): string {
+    const d = mkdtempSync(join(tmpdir(), prefix));
+    dirs.push(d);
+    return d;
+  }
+
+  async function readyEventFor(request: Record<string, unknown>): Promise<BridgeEvent | undefined> {
+    const aamrDir = freshDir("bridge-aamr-");
+    const outboxDir = freshDir("bridge-outbox-");
+    const stateDir = freshDir("bridge-state-");
+    mkdirSync(join(aamrDir, "RESEARCH_REQUESTS"), { recursive: true });
+    writeFileSync(join(aamrDir, "researchos_contract_v1.json"), JSON.stringify(validContract()));
+    writeFileSync(join(aamrDir, "RESEARCH_REQUESTS", "req-x.json"), JSON.stringify(request));
+
+    const events: BridgeEvent[] = [];
+    const watcher = new ResearchBridgeWatcher({
+      aamrToResearchOsPath: aamrDir,
+      researchOsToAamrPath: outboxDir,
+      statePath: join(stateDir, "state.json"),
+      eventsPath: join(stateDir, "events.jsonl"),
+      reconciliationIntervalMs: 100,
+      stabilityDebounceMs: 30,
+      budgetCapUsd: 2,
+      getActiveRunCount: async () => 0,
+      getTodaySpendUsd: async () => 0,
+      onEvent: (e) => events.push(e),
+    });
+    activeWatcher = watcher;
+    await watcher.start();
+    await sleep(500);
+    return events.find((e) => e.eventType === "AAMR_RESEARCH_REQUEST_READY");
+  }
+
+  it("emits status READY_NEEDS_REVIEW, and names the gates it could not run", async () => {
+    const ready = await readyEventFor(validRequest({ requestId: "req-x" }));
+
+    expect(ready).toBeDefined();
+    expect(ready!.status).toBe("READY_NEEDS_REVIEW");
+    expect(ready!.details.uncheckedGates).toContain("NOT_DO_NOT_REDISCOVER");
+  });
+
+  it("emits status READY when the request carries enough to run every gate", async () => {
+    const ready = await readyEventFor(
+      validRequest({ requestId: "req-x", atomicMechanism: "an unrelated mechanism", requiredCapabilities: ["retrieval"] }),
+    );
+
+    expect(ready!.status).toBe("READY");
+    expect(ready!.details.uncheckedGates).toEqual([]);
   });
 });
 

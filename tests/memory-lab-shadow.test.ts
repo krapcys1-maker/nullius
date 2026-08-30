@@ -82,7 +82,22 @@ describe("Memory Lab — shadow mode", () => {
     await expect(shadowCompareRecall({ runId: "run-1", query: "anything", aResult: emptyAResult })).resolves.toBeUndefined();
   });
 
-  it("computes overlapCount between A's and B's returned record ids", async () => {
+  /**
+   * Regression, found 2026-08-30: this comparison ran on `record.id`, which
+   * dedup.ts documents as Hindsight's own BANK-SCOPED node id — two banks mint
+   * independent ids for byte-identical content, so A's and B's could never
+   * match. Every MemoryLabShadowLog row ever written therefore recorded
+   * overlapCount 0, and analysis.ts's summarizeShadowOverlap() then reported
+   * near-total disagreement no matter what the two banks actually returned.
+   * parity.ts and trace.ts were both fixed for exactly this; shadow.ts was
+   * missed.
+   *
+   * The fixture below is the realistic one: DIFFERENT internal ids on the two
+   * sides, the SAME `dedup:<hash>` tag. The previous version of this test gave
+   * both sides the id "shared-id", which is the one arrangement two real banks
+   * never produce — so it passed while production always logged zero.
+   */
+  it("computes overlapCount on the canonical dedupHash, not on Hindsight's bank-scoped record id", async () => {
     setShadowFlags(true, true);
     global.fetch = vi.fn(async (url: string) => {
       if (String(url).includes("/memories/recall")) {
@@ -91,8 +106,8 @@ describe("Memory Lab — shadow mode", () => {
           status: 200,
           json: async () => ({
             results: [
-              { id: "shared-id", tags: ["dedup:hash-shared"], text: "t1", scores: { final: 0.9 } },
-              { id: "b-only-id", tags: ["dedup:hash-b-only"], text: "t2", scores: { final: 0.5 } },
+              { id: "b-bank-node-8f21", tags: ["dedup:hash-shared"], text: "t1", scores: { final: 0.9 } },
+              { id: "b-bank-node-1c04", tags: ["dedup:hash-b-only"], text: "t2", scores: { final: 0.5 } },
             ],
           }),
         } as Response;
@@ -106,7 +121,17 @@ describe("Memory Lab — shadow mode", () => {
     ]);
 
     const aResult: RecallResult = {
-      items: [{ record: { id: "shared-id", memoryType: "VERIFIED_EVIDENCE", content: "t1", timestamp: "2026-01-01T00:00:00Z" } }],
+      items: [
+        {
+          record: {
+            id: "a-bank-node-4d99", // A's own bank id — deliberately unequal to B's
+            memoryType: "VERIFIED_EVIDENCE",
+            content: "t1",
+            timestamp: "2026-01-01T00:00:00Z",
+            tags: ["dedup:hash-shared"],
+          },
+        },
+      ],
       latencyMs: 12,
       empty: false,
     };
@@ -115,6 +140,8 @@ describe("Memory Lab — shadow mode", () => {
 
     expect(shadowLogCreate).toHaveBeenCalledTimes(1);
     const data = shadowLogCreate.mock.calls[0][0].data;
+    expect(data.aRecordIds).toEqual(["hash-shared"]);
+    expect(data.bRecordIds).toEqual(["hash-shared", "hash-b-only"]);
     expect(data.overlapCount).toBe(1);
     expect(data.candidateCountB).toBe(2);
     expect(data.errorB).toBeNull();

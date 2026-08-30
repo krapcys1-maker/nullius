@@ -95,6 +95,33 @@ describe("githubSearch", () => {
     expect(headers.Authorization).toBeUndefined();
   });
 
+  /**
+   * [2026-08-30] The search forced sort=stars&order=desc. The retrieval loop
+   * frequently calls with limit=1, so that asked GitHub for the most-starred
+   * repository matching the words at all — a 40k-star general framework —
+   * rather than the best match, which is typically the small reference
+   * implementation of the mechanism under investigation. GitHub is the only
+   * source that can produce CODE_VERIFIED evidence, so the repository this
+   * returns decides whether code evidence is reachable; the run then recorded
+   * "no implementation found" for a repository nobody had ranked as relevant.
+   *
+   * Omitting both parameters IS the request for best-match relevance; there is
+   * no sort=relevance value to send.
+   */
+  it("does not force a popularity sort, leaving GitHub's best-match relevance in charge", async () => {
+    const fetchMock = mockFetchDispatch({ search: searchResponse([]) });
+    vi.stubGlobal("fetch", fetchMock);
+    const { githubSearch } = await freshGithubSource({ GITHUB_TOKEN: undefined });
+
+    await githubSearch({ query: "personalized conversational agent memory", limit: 1 });
+
+    const [url] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const parsed = new URL(url);
+    expect(parsed.searchParams.get("sort")).toBeNull();
+    expect(parsed.searchParams.get("order")).toBeNull();
+    expect(parsed.searchParams.get("q")).toBe("personalized conversational agent memory");
+  });
+
   it("sends an Authorization header when GITHUB_TOKEN is configured, omits it otherwise", async () => {
     const fetchMock = mockFetchDispatch({ search: searchResponse([]) });
     vi.stubGlobal("fetch", fetchMock);

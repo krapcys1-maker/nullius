@@ -98,14 +98,35 @@ describe("Memory Lab — aggregateB0ParityV2 (pure)", () => {
     expect(report.medianJaccard).toBeCloseTo(0.5); // (0.4+0.6)/2
   });
 
-  it("top1AgreementRate counts agreement only when the first id truly matches (or both are empty)", () => {
+  it("top1AgreementRate counts agreement only when the first id truly matches, and does not score a both-empty query at all", () => {
+    // This metric used to count `(undefined === undefined)` as agreement, so a
+    // query where neither side retrieved anything raised the rate. A run in
+    // which retrieval collapsed on every query scored 1.000. Both-empty
+    // queries (jaccard === null, set by parity.ts) are now excluded from the
+    // denominator and reported as bothEmptyQueryCount instead.
     const perQuery = [
-      { ...item("q1"), aIds: ["a", "b"], bIds: ["a", "c"] }, // agree on top-1
-      { ...item("q2"), aIds: ["x"], bIds: ["y"] }, // disagree
-      { ...item("q3"), aIds: [], bIds: [] }, // both empty -> agreement
+      { ...item("q1"), aIds: ["a", "b"], bIds: ["a", "c"], jaccard: 0.5 }, // agree on top-1
+      { ...item("q2"), aIds: ["x"], bIds: ["y"], jaccard: 0 }, // disagree
+      { ...item("q3"), aIds: [], bIds: [], jaccard: null }, // both empty -> not scored
     ];
     const report = aggregateB0ParityV2(perQuery, 100);
-    expect(report.top1AgreementRate).toBeCloseTo(2 / 3);
+    expect(report.top1AgreementRate).toBeCloseTo(1 / 2); // 1 of the 2 SCORED queries
+    expect(report.bothEmptyQueryCount).toBe(1);
+    expect(report.scoredQueryCount).toBe(2);
+    expect(report.queryCount).toBe(3);
+  });
+
+  it("a run where every query collapsed reports zero scored queries, not perfect agreement", () => {
+    const perQuery = [
+      { ...item("q1"), aIds: [], bIds: [], jaccard: null },
+      { ...item("q2"), aIds: [], bIds: [], jaccard: null },
+    ];
+    const report = aggregateB0ParityV2(perQuery, 100);
+    expect(report.scoredQueryCount).toBe(0);
+    expect(report.bothEmptyQueryCount).toBe(2);
+    expect(report.meanJaccard).toBe(0);
+    expect(report.top1AgreementRate).toBe(0);
+    expect(report.overlapAtK.every((o) => o.rate === 0)).toBe(true);
   });
 
   it("overlapAtK computes per-k overlap rate correctly", () => {

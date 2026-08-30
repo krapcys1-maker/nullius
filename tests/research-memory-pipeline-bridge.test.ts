@@ -212,17 +212,26 @@ describe("retainRunOutputs", () => {
     // handed them under the heading "PRIOR VERIFIED RESEARCH MEMORY".
     expect(memoryTypes).toContain("SOURCE_CLAIM");
     expect(memoryTypes).not.toContain("VERIFIED_EVIDENCE");
-    expect(memoryTypes).toContain("NEGATIVE_EVIDENCE"); // from "contradicts" only
     expect(memoryTypes).toContain("OPEN_QUESTION");
 
-    // [2026-08-25] The distinction this test now exists to protect. Filing
-    // "unsupported" as NEGATIVE_EVIDENCE told later runs that unrefuted ideas
+    // [2026-08-30] Nothing here reaches NEGATIVE_EVIDENCE any more, and that
+    // is the honest count. "claim E" is a paper's abstract arguing against a
+    // claim — nobody read the paper. The bucket a later run sees as "PRIOR
+    // NEGATIVE RESULTS" now requires a class that verifies, exactly as
+    // VERIFIED_EVIDENCE has since 2026-08-26; a refuting abstract is stored as
+    // what it is, with its direction stated in the text.
+    expect(memoryTypes).not.toContain("NEGATIVE_EVIDENCE");
+    const refuting = safeRetainMock.mock.calls.find((c) => String(c[1].content).includes("claim E"))![1];
+    expect(refuting.memoryType).toBe("SOURCE_CLAIM");
+    expect(refuting.content).toContain("argues against this");
+
+    // [2026-08-25] The distinction this test still protects. Filing
+    // "unsupported" as a refutation told later runs that unrefuted ideas
     // had already failed: across the whole history there were 111 `unsupported`
     // rows and ZERO `contradicts`, so every "PRIOR NEGATIVE RESULT" memory
     // offered was merely unverified.
-    const negatives = safeRetainMock.mock.calls.filter((c) => c[1].memoryType === "NEGATIVE_EVIDENCE");
-    expect(negatives.map((c) => c[1].content).join(" ")).toContain("claim E");
-    expect(negatives.map((c) => c[1].content).join(" ")).not.toContain("claim B");
+    const unsupportedRecords = safeRetainMock.mock.calls.filter((c) => String(c[1].content).includes("claim B"));
+    expect(unsupportedRecords.map((c) => c[1].memoryType)).toEqual(["OPEN_QUESTION"]);
 
     // An unverified claim is marked as such rather than stated flatly.
     const openQs = safeRetainMock.mock.calls.filter((c) => c[1].memoryType === "OPEN_QUESTION").map((c) => c[1].content);
@@ -248,12 +257,13 @@ describe("retainRunOutputs", () => {
     const hypothesisContents = safeRetainMock.mock.calls.filter((c) => c[1].memoryType === "FINAL_HYPOTHESIS").map((c) => c[1].content);
     expect(hypothesisContents.join(" ")).not.toContain("H2 (not yet ranked)");
 
-    // "mixed"/"background" evidence never forced into either bucket.
-    const evidenceContents = safeRetainMock.mock.calls
-      .filter((c) => c[1].memoryType === "VERIFIED_EVIDENCE" || c[1].memoryType === "NEGATIVE_EVIDENCE")
-      .map((c) => c[1].content);
-    expect(evidenceContents.join(" ")).not.toContain("claim C");
-    expect(evidenceContents.join(" ")).not.toContain("claim D");
+    // "mixed"/"background" evidence never forced into ANY bucket. Checked
+    // against every retained record, not only the two evidence buckets —
+    // those are now empty for this input, so restricting the check to them
+    // would make it pass without testing anything.
+    const allContents = safeRetainMock.mock.calls.map((c) => String(c[1].content)).join(" ");
+    expect(allContents).not.toContain("claim C");
+    expect(allContents).not.toContain("claim D");
 
     // 1 summary + 1 hypothesis + 3 evidence (supports, unsupported-with-source,
     // contradicts) + 1 open question. The sourceless unsupported claim is dropped.

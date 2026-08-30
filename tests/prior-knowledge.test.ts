@@ -89,8 +89,18 @@ describe("reading what the tester already knows", () => {
     const pk = loadPriorKnowledge(join(dir, "nope"));
     expect(pk.available).toBe(false);
     // An absent ledger must not read as "nothing has ever been tested".
-    expect(assessAgainstPriorKnowledge("anything at all", pk).verdict).toBe("NOVEL");
+    // Verdict UNKNOWN, not NOVEL: NOVEL is the answer to a comparison that was
+    // actually performed, and none was.
+    expect(assessAgainstPriorKnowledge("anything at all", pk).verdict).toBe("UNKNOWN");
     expect(assessAgainstPriorKnowledge("anything at all", pk).rationale).toContain("no prior-knowledge ledger");
+  });
+
+  it("still says NOVEL when the ledger WAS read and simply holds nothing matching", () => {
+    // The distinction the UNKNOWN verdict exists to protect: "we looked and
+    // found nothing" is a finding, "we could not look" is not.
+    const pk = loadPriorKnowledge(dir);
+    expect(pk.available).toBe(true);
+    expect(assessAgainstPriorKnowledge("speaker diarisation for audio streams", pk).verdict).toBe("NOVEL");
   });
 });
 
@@ -192,6 +202,40 @@ describe("the brief handed to the generator", () => {
     expect(brief).toContain("HYDE_QUERY_REFORMULATION");
     expect(brief).toContain("[a donor system]"); // the inline "HyDE" mention
     rmSync(local, { recursive: true, force: true });
+  });
+
+  /**
+   * Found 2026-08-30. An unreadable ledger returned "", so the generator
+   * prompt was byte-for-byte identical to one built where nothing has ever
+   * been settled — no marker, nothing for the run's own report to inherit, and
+   * no way for anyone reading afterwards to tell whether the slate was blank
+   * or merely unread.
+   */
+  it("says so, in the prompt, when the ledger could not be read at all", () => {
+    const brief = renderPriorKnowledgeBrief(loadPriorKnowledge(join(dir, "does-not-exist")));
+
+    expect(brief).not.toBe("");
+    expect(brief).toContain("PRIOR KNOWLEDGE UNAVAILABLE");
+    // And it must not be readable as "nothing has been settled".
+    expect(brief).toContain("evidence of nothing");
+  });
+
+  it("does not put the bridge filesystem path into a model prompt", () => {
+    // The `reason` field carries an absolute path. It belongs in logs, not in
+    // a block handed to the generator.
+    const missing = join(dir, "does-not-exist");
+    const brief = renderPriorKnowledgeBrief(loadPriorKnowledge(missing));
+    expect(brief).not.toContain(missing);
+  });
+
+  it("distinguishes an unreadable ledger from one that was read and holds nothing", () => {
+    const empty = mkdtempSync(join(tmpdir(), "pk-empty-"));
+    writeFileSync(join(empty, "DO_NOT_REDISCOVER.md"), "# Do Not Rediscover\n\n(no entries yet)\n", "utf-8");
+    const brief = renderPriorKnowledgeBrief(loadPriorKnowledge(empty));
+
+    expect(brief).toContain("was read");
+    expect(brief).not.toContain("PRIOR KNOWLEDGE UNAVAILABLE");
+    rmSync(empty, { recursive: true, force: true });
   });
 
   it("never leaks a system or repository name into the prompt", () => {

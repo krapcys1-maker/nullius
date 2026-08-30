@@ -29,6 +29,19 @@ import { type MechanismVocabulary, isMechanisticPhrase } from "@/lib/agents/core
 const MAX_FILES_EXAMINED = 12;
 const MAX_FILE_BYTES = 200_000;
 const SNIPPET_CONTEXT_LINES = 3;
+/**
+ * Recording cap, applied PER FILE rather than to the whole scan.
+ *
+ * It used to break out of the file loop: a prose-heavy first file whose
+ * comments name the mechanism 25 times ended the entire inspection, so the
+ * remaining ranked files — including the one holding the implementation —
+ * were never fetched, and the run reported CODE_NOT_VERIFIED about a search
+ * it had abandoned after one file. The point of the cap is to stop one file
+ * from filling the match list, not to stop the search; the file budget
+ * (MAX_FILES_EXAMINED) is the thing that bounds the request count, and it is
+ * always spent now.
+ */
+const MAX_MATCHES_PER_FILE = 25;
 
 function authHeaders(): Record<string, string> {
   const token = env().GITHUB_TOKEN;
@@ -132,8 +145,30 @@ export interface CodeInspectionResult {
   outcome: CodeInspectionOutcome;
   /** Total source files in the tree — the population we sampled from. */
   filesEnumerated: number;
+  /**
+   * GitHub returned only part of the repository's file tree.
+   *
+   * The API caps a recursive tree listing and sets `truncated: true` when it
+   * does; the flag was declared on the response type here and never read. For
+   * a large repository that means the implementation file may simply not be in
+   * the list we ranked and opened, `filesEnumerated` is a denominator for a
+   * population we never saw, and CODE_NOT_VERIFIED is then a fact about
+   * GitHub's page size rather than about the repository. A negative derived
+   * from a truncated listing has to say so out loud.
+   */
+  treeTruncated: boolean;
   /** Files whose contents were actually fetched and read. */
   filesExamined: string[];
+  /**
+   * One entry per file we ranked, opened and failed to read.
+   *
+   * Only the all-or-nothing case used to be reported (via INSPECTION_FAILED):
+   * if a single file came back, the other eleven failures were discarded. Ten
+   * of twelve reads failing on a rate limit produced CODE_NOT_VERIFIED with
+   * "no mechanism phrase or term matched in the files read" and nothing
+   * anywhere recording that most of the reads never happened.
+   */
+  readFailures: string[];
   matches: CodeMatch[];
   /** Artifacts that raise the ceiling from CODE_VERIFIED to REPO_ARTIFACT_VERIFIED. */
   artifacts: { config: string[]; evaluation: string[]; results: string[] };
@@ -328,7 +363,9 @@ export async function inspectRepository(
     repo,
     outcome: "CODE_NOT_VERIFIED",
     filesEnumerated: 0,
+    treeTruncated: false,
     filesExamined: [],
+    readFailures: [],
     matches: [],
     artifacts: { config: [], evaluation: [], results: [] },
     depth: "REPO_FOUND",
@@ -346,6 +383,11 @@ export async function inspectRepository(
     `${REPOS_BASE}/${repo}/git/trees/${branch}?recursive=1`,
   );
   if (!tree.ok) return { ...base, outcome: "INSPECTION_FAILED", failureReason: `file tree: ${tree.error}` };
+
+  // GitHub sets this when the recursive listing hit its cap. Everything below
+  // — the ranking, the file budget, `filesEnumerated` — then describes a
+  // partial view of the repository, and every negative has to carry that.
+  const treeTruncated = tree.data.truncated === true;
 
   const all = (tree.data.tree ?? []).filter((e) => e.type === "blob" && typeof e.path === "string");
   const sourceFiles = all.filter((e) => SOURCE_EXTENSIONS.some((ext) => e.path!.toLowerCase().endsWith(ext)));
@@ -366,17 +408,24 @@ export async function inspectRepository(
 
   const matches: CodeMatch[] = [];
   const examined: string[] = [];
-  let firstFailure: string | undefined;
+  // Every failed read, not just the first: see CodeInspectionResult.readFailures.
+  const readFailures: string[] = [];
 
   for (const f of ranked) {
     const file = await ghJson<{ content?: string; encoding?: string }>(
       `${REPOS_BASE}/${repo}/contents/${encodeURI(f.path)}?ref=${encodeURIComponent(branch)}`,
     );
     if (!file.ok) {
-      firstFailure ??= `contents ${f.path}: ${file.error}`;
+      readFailures.push(`contents ${f.path}: ${file.error}`);
       continue;
     }
-    if (file.data.encoding !== "base64" || typeof file.data.content !== "string") continue;
+    if (file.data.encoding !== "base64" || typeof file.data.content !== "string") {
+      // Also a file we opened and could not read (submodule, oversized blob,
+      // unexpected payload). Skipping it silently makes the negative look
+      // like it rested on more evidence than it did.
+      readFailures.push(`contents ${f.path}: unreadable payload (encoding ${String(file.data.encoding)})`);
+      continue;
+    }
 
     const text = Buffer.from(file.data.content, "base64").toString("utf-8");
     examined.push(f.path);
@@ -385,6 +434,7 @@ export async function inspectRepository(
     // comment. looksLikeComment() alone sees only the opening delimiter.
     const inBlock = markBlockComments(lines);
 
+    let matchesInFile = 0;
     for (let i = 0; i < lines.length; i++) {
       const lower = lines[i].toLowerCase();
       for (const term of [...phrases, ...singles]) {
@@ -405,11 +455,13 @@ export async function inspectRepository(
           // Only prose needs corroborating; a match already in code is its own.
           corroboratingCode: isProse ? findCorroboratingCode(lines, term, i, inBlock) : undefined,
         });
+        matchesInFile++;
         break;
       }
-      if (matches.length >= 25) break;
+      // Per file, so a chatty README-ish module stops filling the match list
+      // without also ending the scan of every file ranked below it.
+      if (matchesInFile >= MAX_MATCHES_PER_FILE) break;
     }
-    if (matches.length >= 25) break;
   }
 
   // Could not read a single file: that is a failed inspection, not a negative
@@ -420,8 +472,10 @@ export async function inspectRepository(
       ...base,
       outcome: "INSPECTION_FAILED",
       filesEnumerated: sourceFiles.length,
+      treeTruncated,
+      readFailures,
       artifacts,
-      failureReason: firstFailure ?? "no readable source files could be fetched",
+      failureReason: readFailures[0] ?? "no readable source files could be fetched",
     };
   }
 
@@ -514,7 +568,9 @@ export async function inspectRepository(
     repo,
     outcome: verified ? "CODE_VERIFIED" : "CODE_NOT_VERIFIED",
     filesEnumerated: sourceFiles.length,
+    treeTruncated,
     filesExamined: examined,
+    readFailures,
     matches,
     artifacts,
     depth: verified ? (hasEvalArtifacts ? "BENCHMARK_FOUND" : "CODE_INSPECTED") : "README_READ",
@@ -541,7 +597,25 @@ export function describeInspection(r: CodeInspectionResult): string {
     // reason to give. Every negative this function produces is a statement
     // about what was read, never about what exists.
     const found = r.verdictReason ?? `no match for ${r.searchedTerms.join(", ")}`;
-    return `${r.repo}: ${scope}. Not verified — ${found}. This does not establish that no implementation exists.`;
+    // Two ways this negative can be weaker than the sentence above suggests,
+    // and both were previously computed (or computable) and then dropped: a
+    // file list GitHub truncated, and files we opened but could not read. A
+    // reader deciding what this verdict is worth needs them in the same line
+    // as the verdict, not in a field nobody prints.
+    const caveats: string[] = [];
+    if (r.treeTruncated) {
+      caveats.push(
+        `GitHub truncated the file tree, so the ${r.filesEnumerated} enumerated file(s) are not the whole repository and the implementation may never have been in the list we ranked`,
+      );
+    }
+    if (r.readFailures.length > 0) {
+      const attempted = r.filesExamined.length + r.readFailures.length;
+      caveats.push(
+        `${r.readFailures.length} of ${attempted} file read(s) failed (first: ${r.readFailures[0]}), so fewer files were actually searched than were selected`,
+      );
+    }
+    const caveat = caveats.length > 0 ? ` Caveat: ${caveats.join("; ")}.` : "";
+    return `${r.repo}: ${scope}. Not verified — ${found}.${caveat} This does not establish that no implementation exists.`;
   }
   return `${r.repo}: ${scope}, found ${r.matches.length} match(es). Verified — ${r.verdictReason ?? "no reason recorded"}`;
 }
