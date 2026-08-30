@@ -31,6 +31,19 @@ async function main() {
   const aBank = banks.find((b) => b.bank_id === "researchos");
   const bBank = banks.find((b) => b.bank_id === bankId);
 
+  // The verdict comes from checkBankCoverage, not from `missing.length === 0`.
+  // A mistyped snapshotId (or an empty snapshot) yields zero hashes to check,
+  // and "nothing was missing" then read as HINDSIGHT_COVERAGE_PASS — a pass
+  // recorded in the durable experiment ledger for a bank nobody looked in.
+  const verdict =
+    coverage.verdict === "COVERAGE_COMPLETE"
+      ? "HINDSIGHT_COVERAGE_PASS"
+      : coverage.verdict === "NOTHING_CHECKED"
+        ? "HINDSIGHT_COVERAGE_NOT_CHECKED"
+        : coverage.verdict === "COVERAGE_UNKNOWN"
+          ? "HINDSIGHT_COVERAGE_UNKNOWN"
+          : "HINDSIGHT_COVERAGE_FAIL";
+
   const result = {
     snapshotId,
     bankId,
@@ -39,12 +52,16 @@ async function main() {
     snapshotRecordCount: dedupHashes.length,
     bCoveragePresent: coverage.present.length,
     bCoverageMissing: coverage.missing.length,
+    bCoverageUnknown: coverage.unknown.length,
     missingDedupHashes: coverage.missing,
-    verdict: coverage.missing.length === 0 ? "HINDSIGHT_COVERAGE_PASS" : "HINDSIGHT_COVERAGE_FAIL",
+    unknownDedupHashes: coverage.unknown,
+    coverageVerdict: coverage.verdict,
+    verdict,
   };
 
   console.log(JSON.stringify(result, null, 2));
   console.log(`\nVERDICT: ${result.verdict}`);
+  if (verdict !== "HINDSIGHT_COVERAGE_PASS") process.exitCode = 1;
 
   await recordExperimentEvent({
     controlProvider: "hindsight (bankId=researchos)",
@@ -54,7 +71,9 @@ async function main() {
     recordCount: dedupHashes.length,
     benchmarkStatus: "INFRA_ONLY",
     event: { script: "memory-lab-hindsight-coverage-check.ts", ...result },
-    note: `Hindsight-index coverage check: ${result.verdict} (${coverage.present.length}/${dedupHashes.length} present)`,
+    costUsd: 0,
+    costBasis: "ZERO_BY_CONSTRUCTION",
+    note: `Hindsight-index coverage check: ${result.verdict} (${coverage.present.length}/${dedupHashes.length} present, ${coverage.unknown.length} unanswered)`,
   });
 }
 

@@ -110,7 +110,12 @@ async function main() {
     benchmarkStatus: "INFRA_ONLY",
     recordCount: toSeed.length,
     event: { script: "memory-lab-seed-b.ts", retained, deduped, errors, limit: limit ?? null, all },
-    note: `Seeded ${toSeed.length}/${allRecords.length} snapshot records into ${bankId}`,
+    // Each non-deduped retain() above is a real, billed Hindsight fact
+    // extraction. The 2026-08-24 S0 reseed of 28 records cost $0.1440 and
+    // sits in this ledger as $0.00 because costUsd used to default to zero.
+    costUsd: 0,
+    costBasis: "UNMEASURED",
+    note: `Seeded ${toSeed.length}/${allRecords.length} snapshot records into ${bankId}. ${retained} billed retain() calls (${deduped} deduped, free), cost not accounted.`,
   });
 }
 

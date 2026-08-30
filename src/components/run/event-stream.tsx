@@ -36,7 +36,25 @@ const EVENT_COLORS: Record<string, string> = {
   session_cancelled: "border-l-zinc-500",
 };
 
-export function EventStream({ events }: { events: UiEvent[] }) {
+/**
+ * Event types that mean something went wrong. A type that is not in
+ * EVENT_COLORS falls back to a neutral grey border — the same treatment a
+ * `checkpoint` gets — so any failure event added after this map was written
+ * renders as routine. Matching on the type's own shape catches those: a
+ * colour map is a lookup table that silently defaults to "fine".
+ */
+const FAILURE_PATTERN = /(fail|error|abort|cancel|timeout|denied|refus|breaker|degrad|stall|stagnat)/i;
+const WARNING_PATTERN = /(skip|limit|pause|warn|declin|incomplete|partial|stale)/i;
+
+export function borderClassFor(eventType: string): string {
+  const known = EVENT_COLORS[eventType];
+  if (known) return known;
+  if (FAILURE_PATTERN.test(eventType)) return "border-l-red-400";
+  if (WARNING_PATTERN.test(eventType)) return "border-l-amber-400";
+  return "border-l-zinc-700";
+}
+
+export function EventStream({ events, runIsTerminal }: { events: UiEvent[]; runIsTerminal?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const [stick, setStick] = useState(true);
 
@@ -64,7 +82,7 @@ export function EventStream({ events }: { events: UiEvent[] }) {
             transition={{ duration: 0.18 }}
             className={cn(
               "border-l-2 pl-3 pr-2 py-2 mb-1 bg-card/30 hover:bg-card transition-colors rounded-r-sm",
-              EVENT_COLORS[e.eventType] ?? "border-l-zinc-700",
+              borderClassFor(e.eventType),
             )}
           >
             <div className="flex items-center justify-between gap-2">
@@ -82,9 +100,19 @@ export function EventStream({ events }: { events: UiEvent[] }) {
           </motion.div>
         ))}
       </AnimatePresence>
-      {events.length === 0 && (
-        <div className="text-xs text-muted-foreground p-4">Waiting for events…</div>
-      )}
+      {events.length === 0 &&
+        // "Waiting for events…" asserts that events are still coming. For a
+        // run that has already ended, an empty stream means the events were
+        // never written or could not be loaded — the opposite of waiting, and
+        // it used to render with identical words.
+        (runIsTerminal ? (
+          <div className="text-xs text-amber-400/80 p-4">
+            This run has ended and no events were loaded. Not &ldquo;waiting&rdquo; — either nothing was recorded or the event stream
+            could not be read.
+          </div>
+        ) : (
+          <div className="text-xs text-muted-foreground p-4">Waiting for events…</div>
+        ))}
     </div>
   );
 }

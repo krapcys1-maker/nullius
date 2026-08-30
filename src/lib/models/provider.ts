@@ -54,7 +54,20 @@ export interface ModelProvider {
     ctx?: ModelCallContext,
   ): Promise<GenerateTextResult>;
   healthCheck(): Promise<HealthCheckResult>;
-  estimateCostUsd?(promptTokens: number, completionTokens: number): number;
+  /**
+   * Required, not optional.
+   *
+   * As an optional member, every call site had to reach it through
+   * `provider.estimateCostUsd?.(p, c)`, and the natural completion of that
+   * expression is `?? 0` — which prices an unpriceable call at nothing. A
+   * provider added later that simply forgot to implement this would then log
+   * ModelCall rows with `estimatedCostUsd: 0` rather than NULL, and 0 is a
+   * cost the budget gate accepts as fact: getModelCostUsd() charges NULL rows
+   * an unknown-cost floor precisely because zero is the one answer guaranteed
+   * to be wrong, and a literal 0 slips past that floor. Making it required
+   * means tsc refuses the provider instead.
+   */
+  estimateCostUsd(promptTokens: number, completionTokens: number): number;
 }
 
 export type ModelPurpose =

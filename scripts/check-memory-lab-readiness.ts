@@ -27,6 +27,10 @@ async function main() {
       benchmarkStatus: result.verdict === "TOO_EARLY_FOR_MEANINGFUL_BENCHMARK" ? "INFRA_ONLY" : result.verdict,
       lastReadinessCheck: result,
       event: { script: "check-memory-lab-readiness.ts" },
+      // Pure Postgres counts/group-bys over CanonicalMemoryRecord. No network
+      // call, no model call is reachable from checkReadiness().
+      costUsd: 0,
+      costBasis: "ZERO_BY_CONSTRUCTION",
       note: `Readiness check: ${result.verdict}`,
     });
     console.log("\n[check-memory-lab-readiness] recorded to MemoryLabExperiment.");

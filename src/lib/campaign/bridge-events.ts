@@ -31,22 +31,65 @@ export function appendBridgeEvent(
   return full;
 }
 
-/** Read-only replay of the whole event log — used by tests and by anything reconstructing state from history, never by the append path itself. */
-export function readBridgeEvents(eventsPath: string): BridgeEvent[] {
-  if (!existsSync(eventsPath)) return [];
+export interface BridgeEventLogRead {
+  events: BridgeEvent[];
+  /** True when the log file does not exist at all — distinct from an existing, empty log. */
+  missing: boolean;
+  /** How many non-blank lines could not be parsed. Every one is an event that happened and is now unreadable. */
+  unreadableLines: number;
+  /** 1-based line numbers of the unreadable lines, for repair. */
+  unreadableLineNumbers: number[];
+}
+
+/**
+ * Read-only replay of the whole event log, with the damage reported.
+ *
+ * The previous version swallowed unparseable lines and returned only what
+ * survived, so a torn or truncated log was indistinguishable from a log in
+ * which those events never happened — and `latestEventForPath()` over the
+ * survivors then answers "this path was never published" with the same
+ * confidence for "we published it and the record is corrupt". A dropped
+ * line is missing evidence, not evidence of absence; it is still skipped
+ * (an append-only log genuinely can be torn by an interrupted write) but it
+ * is now counted and surfaced.
+ */
+export function readBridgeEventLog(eventsPath: string): BridgeEventLogRead {
+  if (!existsSync(eventsPath)) return { events: [], missing: true, unreadableLines: 0, unreadableLineNumbers: [] };
   const raw = readFileSync(eventsPath, "utf-8");
-  const lines = raw.split("\n").filter((l) => l.trim().length > 0);
   const events: BridgeEvent[] = [];
-  for (const line of lines) {
+  const unreadableLineNumbers: number[] = [];
+  const allLines = raw.split("\n");
+  for (let i = 0; i < allLines.length; i++) {
+    const line = allLines[i];
+    if (line.trim().length === 0) continue;
     try {
       events.push(JSON.parse(line) as BridgeEvent);
     } catch {
-      // A malformed line must never crash the reader — append-only logs
-      // can in principle be torn by an interrupted write; skip and move on.
-      continue;
+      unreadableLineNumbers.push(i + 1);
     }
   }
-  return events;
+  return { events, missing: false, unreadableLines: unreadableLineNumbers.length, unreadableLineNumbers };
+}
+
+/**
+ * Convenience wrapper returning just the parseable events.
+ *
+ * THROWS when any line is unreadable. Callers that legitimately want a
+ * best-effort read of a damaged log must call readBridgeEventLog() and
+ * decide what to do about `unreadableLines` explicitly — silently returning
+ * a partial history under a name that reads like a complete one is the
+ * whole defect.
+ */
+export function readBridgeEvents(eventsPath: string): BridgeEvent[] {
+  const read = readBridgeEventLog(eventsPath);
+  if (read.unreadableLines > 0) {
+    throw new Error(
+      `readBridgeEvents: ${read.unreadableLines} unreadable line(s) in ${eventsPath} (line ${read.unreadableLineNumbers.slice(0, 5).join(", ")}` +
+        `${read.unreadableLineNumbers.length > 5 ? ", …" : ""}) — refusing to return a partial event history as if it were complete. ` +
+        `Use readBridgeEventLog() to read it anyway with the damage reported.`,
+    );
+  }
+  return read.events;
 }
 
 export function filterEventsByType(events: BridgeEvent[], type: BridgeEventType): BridgeEvent[] {

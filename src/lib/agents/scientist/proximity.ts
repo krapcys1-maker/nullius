@@ -22,9 +22,28 @@ const Schema = ProximitySchema;
 
 export const SYSTEM = "You are the ResearchOS ProximityAgent. Cluster hypotheses by mechanism similarity.";
 
+/**
+ * Why this clustering pass legitimately produced no clusters.
+ *
+ * Same contract as GenerationAgent/RankingAgent/EvolutionAgent (see
+ * src/lib/agents/core/verification.ts): only an explicit sentinel makes a
+ * zero-result pass verifiable, and a bare zero must still fail.
+ * `invalid_hypothesis_ids` is a sentinel that names a FAILURE — the verifier
+ * uses it to report the real cause instead of "did not assign any clusterIds",
+ * exactly as EvolutionAgent's `invalid_parent_ids` does.
+ */
+export type ProximityDecline = "no_candidates" | "invalid_hypothesis_ids";
+
 export async function runProximity(
   ctx: AgentInvocation,
-): Promise<AgentExecResult<{ clusters: { label: string; size: number }[]; underexplored: string[] }>> {
+): Promise<
+  AgentExecResult<{
+    clusters: { label: string; size: number }[];
+    underexplored: string[];
+    declinedReason?: ProximityDecline;
+    droppedForBadIds?: number;
+  }>
+> {
   const hyps = await prisma.hypothesis.findMany({
     where: { runId: ctx.run.id },
     orderBy: { createdAt: "asc" },
@@ -32,7 +51,7 @@ export async function runProximity(
   });
   if (hyps.length === 0) {
     return {
-      output: { clusters: [], underexplored: [] },
+      output: { clusters: [], underexplored: [], declinedReason: "no_candidates" },
       summary: "No hypotheses to cluster.",
     };
   }
@@ -80,10 +99,14 @@ export async function runProximity(
 
   const validIds = new Set(hyps.map((h) => h.id));
   const clusterSizes: { label: string; size: number }[] = [];
+  let droppedForBadIds = 0;
   for (const c of data.clusters) {
     const id = nanoId(10);
     const targets = c.hypothesisIds.filter((hid) => validIds.has(hid));
-    if (targets.length === 0) continue;
+    if (targets.length === 0) {
+      droppedForBadIds++;
+      continue;
+    }
     clusterSizes.push({ label: c.label, size: targets.length });
     await prisma.hypothesis.updateMany({
       where: { id: { in: targets } },
@@ -130,8 +153,19 @@ export async function runProximity(
         ]
       : [];
 
+  // Every cluster the model proposed cited only hypothesis ids that do not
+  // exist in this run, so not one clusterId was written. `clusters: []` on its
+  // own is indistinguishable from "the model returned no clusters", and the
+  // ProximityAgent verifier used to re-derive its verdict from a RUN-WIDE
+  // count of hypotheses carrying a clusterId — which an earlier pass may have
+  // set — so a pass that clustered nothing could verify as "ok" on another
+  // pass's work. Naming the cause here is what lets the verifier fail it for
+  // the right reason instead of "did not assign any clusterIds".
+  const declinedReason: ProximityDecline | undefined =
+    clusterSizes.length === 0 && droppedForBadIds > 0 ? "invalid_hypothesis_ids" : undefined;
+
   return {
-    output: { clusters: clusterSizes, underexplored: data.underexplored },
+    output: { clusters: clusterSizes, underexplored: data.underexplored, declinedReason, droppedForBadIds },
     summary: `Clustered into ${clusterSizes.length} groups${
       data.underexplored.length ? `, ${data.underexplored.length} underexplored area(s).` : "."
     }`,

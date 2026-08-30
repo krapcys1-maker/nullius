@@ -42,7 +42,13 @@ async function main() {
     bVariant: "B0",
     benchmarkStatus: report.verdict === "BLOCKED_NO_HINDSIGHT_INDEX" ? "INFRA_ONLY" : report.verdict,
     event: { script: "memory-lab-b0-parity-check.ts", verdict: report.verdict, bIndexedRecords: report.bIndexedRecords, queries: queries.length },
-    note: `B0 parity check: ${report.verdict}`,
+    // Issues real recall() traffic against both banks. Hindsight's recall
+    // reports no separate LLM token usage (pilot-v2 postmortem §6), but that
+    // was "likely local embedding + reranker", never an accounted figure —
+    // so 0 here is a floor with no measurement behind it, not a known zero.
+    costUsd: 0,
+    costBasis: "UNMEASURED",
+    note: `B0 parity check: ${report.verdict} (cost of ${queries.length} recall pairs not accounted)`,
   });
 }
 

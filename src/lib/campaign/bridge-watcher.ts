@@ -33,7 +33,7 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { AAMR_TO_RESEARCHOS_BRIDGE_PATH, RESEARCHOS_TO_AAMR_BRIDGE_PATH, loadAamrContract } from "./aamr-contract-reader";
 import { classifyAamrDocument, diffAamrContract, evaluateIntakeGates, parseResearchRequestFile } from "./bridge-intake";
-import { emptyBridgeState, getBridgeItem, loadBridgeState, saveBridgeState, upsertBridgeItem } from "./bridge-state";
+import { emptyBridgeState, getBridgeItem, loadBridgeStateWithSource, saveBridgeState, upsertBridgeItem } from "./bridge-state";
 import { appendBridgeEvent } from "./bridge-events";
 import type { AamrContract, BridgeDirection, BridgeEvent, BridgeItemState, BridgeItemStatus, BridgeState, IntakeGateName, ResearchRequest } from "./types";
 
@@ -126,12 +126,23 @@ export class ResearchBridgeWatcher {
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
-    this.state = loadBridgeState(this.statePath);
-    this.log(
-      this.state.watcherStartedAt === null
-        ? `[bridge-watcher] first-ever start — no prior state at ${this.statePath}`
-        : `[bridge-watcher] resuming — previous session started ${this.state.watcherStartedAt}, ${Object.keys(this.state.items).length} known item(s)`,
-    );
+    const loaded = loadBridgeStateWithSource(this.statePath);
+    this.state = loaded.state;
+    if (loaded.source === "UNREADABLE" || loaded.source === "SCHEMA_MISMATCH") {
+      // Not a first-ever start. A durable cursor existed and was lost. This
+      // used to print "first-ever start — no prior state", which is a claim
+      // about history derived from an inability to read history.
+      this.log(
+        `[bridge-watcher] WARNING: state file at ${this.statePath} exists but is ${loaded.source} (${loaded.error ?? "no detail"}) — ` +
+          `starting from an empty cursor. Startup reconciliation re-derives items still on disk; anything already consumed or moved is NOT recoverable from here.`,
+      );
+    } else {
+      this.log(
+        loaded.source === "NO_PRIOR_STATE"
+          ? `[bridge-watcher] first-ever start — no prior state at ${this.statePath}`
+          : `[bridge-watcher] resuming — previous session started ${this.state.watcherStartedAt}, ${Object.keys(this.state.items).length} known item(s)`,
+      );
+    }
     this.state = { ...this.state, watcherStartedAt: new Date().toISOString() };
 
     this.log(`[bridge-watcher] watched paths:\n  AAMR -> ResearchOS: ${this.aamrToResearchOsPath}\n  ResearchOS -> AAMR: ${this.researchOsToAamrPath}`);

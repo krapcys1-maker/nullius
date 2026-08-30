@@ -74,7 +74,11 @@ async function main() {
       systematicLossCountB: report.systematicLoss.consistentlyMissingFromB.length,
       systematicLossCountA: report.systematicLoss.consistentlyMissingFromA.length,
     },
-    note: `B0_PARITY_V2: meanJaccard=${report.meanJaccard.toFixed(3)}, medianJaccard=${report.medianJaccard.toFixed(3)}, top1Agreement=${report.top1AgreementRate.toFixed(3)}`,
+    // Same reasoning as memory-lab-b0-parity-check.ts: real recall() traffic
+    // against both banks, with no accounted per-call figure. 0 is a floor.
+    costUsd: 0,
+    costBasis: "UNMEASURED",
+    note: `B0_PARITY_V2: meanJaccard=${report.meanJaccard.toFixed(3)}, medianJaccard=${report.medianJaccard.toFixed(3)}, top1Agreement=${report.top1AgreementRate.toFixed(3)} (recall cost not accounted)`,
   });
 }
 

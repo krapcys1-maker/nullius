@@ -68,7 +68,14 @@ export function classifyResearchTarget(target: CandidateTarget, contract: AamrCo
   // excluded"), and a capability AAMR's envelope never mentions at all is
   // treated the same conservative way: needs a cheap check first, never
   // silently assumed available.
-  if (capCheck.status === "UNCERTAIN") {
+  //
+  // Gated on there actually being a matched request or gap. TESTABLE_WITH_-
+  // PRECONDITION is one of the two statuses allowed to become a run's target
+  // (campaign contract §4), so returning it for a target the contract has no
+  // opinion on at all would promote "we know nothing about this" into "this
+  // is runnable pending a cheap check" — the exact upgrade-by-default this
+  // filter exists to prevent.
+  if (capCheck.status === "UNCERTAIN" && (request || gap)) {
     return {
       status: "TESTABLE_WITH_PRECONDITION",
       reason: capCheck.reason,
@@ -78,7 +85,7 @@ export function classifyResearchTarget(target: CandidateTarget, contract: AamrCo
     };
   }
 
-  if (request || gap) {
+  if (capCheck.status === "AVAILABLE" && (request || gap)) {
     return {
       status: "TESTABLE_NOW",
       reason: request
@@ -91,7 +98,10 @@ export function classifyResearchTarget(target: CandidateTarget, contract: AamrCo
 
   return {
     status: "UNKNOWN",
-    reason: "no DO_NOT_REDISCOVER match, no precondition conflict, and no specific gap/request reference given — the contract has no direct opinion on this target; classify via independent judgment",
+    reason:
+      "no DO_NOT_REDISCOVER match, no precondition conflict, and no specific gap/request reference given — the contract has no direct opinion on this target; classify via independent judgment" +
+      (capCheck.status === "UNCERTAIN" ? ` (also: ${capCheck.reason})` : ""),
+    uncertainCapabilities: capCheck.status === "UNCERTAIN" ? capCheck.uncertainCapabilities : undefined,
   };
 }
 
@@ -123,6 +133,34 @@ export interface CapabilityCheckResult {
  */
 export function checkCapabilities(requiredCapabilities: string[], contract: AamrContract): CapabilityCheckResult {
   const statusForCapability = (cap: string) => contract.testabilityEnvelope.entries.find((e) => e.capability === cap)?.status;
+
+  // An empty requirement list is not a satisfied one. Every filter below is
+  // vacuously true over [], so this returned AVAILABLE with the reason "all
+  // required capabilities confirmed CAN_TEST_NOW" for a target that named no
+  // capabilities at all — a confident statement about AAMR's testability
+  // envelope derived from never consulting it. classifyResearchTarget then
+  // reported TESTABLE_NOW "no capability uncertainty" and a paid research run
+  // could be spent on a target whose preconditions were never stated.
+  if (requiredCapabilities.length === 0) {
+    return {
+      status: "UNCERTAIN",
+      uncertainCapabilities: [],
+      reason:
+        "no requiredCapabilities were stated on this target, so nothing was checked against AAMR's testability envelope — " +
+        "needs the capabilities named (or a cheap check) before this can be called testable",
+    };
+  }
+
+  // An envelope with no entries answers nothing about any capability; every
+  // lookup below would come back undefined and fall into UNCERTAIN anyway,
+  // but say so explicitly rather than as a coincidence of the filters.
+  if (contract.testabilityEnvelope.entries.length === 0) {
+    return {
+      status: "UNCERTAIN",
+      uncertainCapabilities: [...requiredCapabilities],
+      reason: `the loaded contract's testability envelope has no entries, so none of ${requiredCapabilities.join(", ")} could be checked`,
+    };
+  }
 
   const missingCapabilities = requiredCapabilities.filter((cap) => statusForCapability(cap) === "CANNOT_TEST_NOW");
   if (missingCapabilities.length > 0) {

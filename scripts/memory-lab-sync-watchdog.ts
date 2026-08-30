@@ -38,6 +38,10 @@ async function main() {
       experimentalProvider: "hindsight_memlab_b0 canonical mirror (bankId=researchos_memlab_b0)",
       benchmarkStatus: "INFRA_ONLY",
       event: { script: "memory-lab-sync-watchdog.ts", ...status },
+      // Canonical-mirror comparison only: Postgres reads plus (with
+      // --backfill) Postgres writes. sync.ts never calls Hindsight retain().
+      costUsd: 0,
+      costBasis: "ZERO_BY_CONSTRUCTION",
       note: `Sync watchdog: ${status.verdict}`,
     });
     console.log("\n[memory-lab-sync-watchdog] recorded to MemoryLabExperiment.");

@@ -1,14 +1,29 @@
 import { prisma } from "@/lib/db/prisma";
 import { writeMemory } from "@/lib/agents/core/memory";
 import { logToolCall } from "@/lib/tools/registry";
+import { isProcessWork } from "@/lib/agents/core/mechanism-terms";
 import { SOURCE_REGISTRY, DEFAULT_SOURCE_CONFIG, dedupeDocuments, type SourceId } from "@/lib/sources";
 import type { NormalizedDocument } from "@/lib/sources/types";
 import type { AgentInvocation, AgentExecResult } from "./context";
+
+/**
+ * Why this pass legitimately did no work.
+ *
+ * Same contract as GenerationAgent/RankingAgent/EvolutionAgent (see
+ * src/lib/agents/core/verification.ts): only an explicit sentinel makes a
+ * zero-result pass verifiable as a success. A bare `stored: 0` must keep
+ * failing, because "every ChEMBL call returned HTTP 500" and "this run has no
+ * compound to look up" produce the identical number.
+ */
+export type DomainDecline = "no_domain_sources" | "no_domain_entities";
 
 interface DomainOutput {
   attempted: string[];
   stored: number;
   failures: { source: string; message: string }[];
+  /** How many searches this pass actually sent. Distinguishes "searched and found nothing" from "sent nothing". */
+  queriesIssued: number;
+  declinedReason?: DomainDecline;
 }
 
 const DOMAIN_SOURCES: SourceId[] = ["chembl", "uniprot", "alphafold"];
@@ -18,8 +33,9 @@ const DOMAIN_SOURCES: SourceId[] = ["chembl", "uniprot", "alphafold"];
  *
  * Pulls ChEMBL / UniProt / AlphaFold data when those sources are enabled and
  * the constraints contain entities the tools can act on (proteins/compounds).
- * If no relevant data is present, gracefully no-ops (returning an "attempted: []"
- * output) so the supervisor doesn't keep rescheduling it.
+ * When there is nothing actionable it declines explicitly (`declinedReason`)
+ * rather than returning a bare zero, so the supervisor doesn't keep
+ * rescheduling it *and* the verifier can still fail a pass that broke.
  */
 export async function runDomainRetrieval(ctx: AgentInvocation): Promise<AgentExecResult<DomainOutput>> {
   const cfg = (ctx.run.sourceConfig as Record<string, { enabled?: boolean; maxResults?: number }> | null) ?? {};
@@ -43,21 +59,47 @@ export async function runDomainRetrieval(ctx: AgentInvocation): Promise<AgentExe
     alphafold: dedupe(((entities.proteins as string[] | undefined) ?? []).slice(0, 3)),
   };
 
-  // Fallback: use goal as a query for ChEMBL / UniProt if no entities were named.
-  if ((queries.chembl?.length ?? 0) === 0) queries.chembl = [goal.slice(0, 80)];
-  if ((queries.uniprot?.length ?? 0) === 0) queries.uniprot = [goal.slice(0, 80)];
+  // Fallback: use the goal as a query for ChEMBL / UniProt when no entities
+  // were named — but ONLY when the goal reads as a subject, not as an
+  // instruction.
+  //
+  // Unconditionally, this fallback searched ChEMBL's molecule index and
+  // UniProt's protein index for the first 80 characters of an English task
+  // description ("Identify mechanisms that remedy retrieval anchor failure
+  // in..."). Those return nothing, reliably — and the pass then recorded
+  // `attempted: ["chembl","uniprot"], stored: 0, failures: []`, which reads as
+  // "we searched the chemistry and protein databases and there is nothing
+  // there" when the truth is "this run never had a compound or protein to look
+  // up". It also made `attempted` non-empty on every run with those sources
+  // enabled, so the decline path below could never be reached.
+  //
+  // This is the same root pattern as the CODE_VERIFIED and query-leak defects:
+  // task-meta prose used as domain vocabulary. isProcessWork() is the filter
+  // this repository already uses for it (see mechanism-terms.ts). A goal that
+  // genuinely names its subject — "BRD4 inhibitors in triple-negative breast
+  // cancer" — still passes through.
+  const goalQuery = goal.slice(0, 80).trim();
+  const goalIsUsableAsQuery = goalQuery.length > 0 && !isProcessWork(goalQuery);
+  if (goalIsUsableAsQuery) {
+    if ((queries.chembl?.length ?? 0) === 0) queries.chembl = [goalQuery];
+    if ((queries.uniprot?.length ?? 0) === 0) queries.uniprot = [goalQuery];
+  }
 
   const attempted: string[] = [];
   const failures: { source: string; message: string }[] = [];
   const collected: NormalizedDocument[] = [];
+  let enabledCount = 0;
+  let queriesIssued = 0;
 
   for (const sid of DOMAIN_SOURCES) {
     const sCfg = { ...DEFAULT_SOURCE_CONFIG[sid], ...(cfg?.[sid] ?? {}) };
     if (!sCfg.enabled) continue;
+    enabledCount++;
     const qList = queries[sid] ?? [];
     if (qList.length === 0) continue;
     attempted.push(sid);
     for (const q of qList) {
+      queriesIssued++;
       try {
         const result = await logToolCall(
           {
@@ -111,12 +153,21 @@ export async function runDomainRetrieval(ctx: AgentInvocation): Promise<AgentExe
     });
   }
 
+  // A decline is only earned when nothing was searchable in the first place.
+  // Once a single query went out, this pass's outcome is decided by what the
+  // providers actually did — and the verifier reads that from the ToolCall
+  // rows, not from here.
+  const declinedReason: DomainDecline | undefined =
+    attempted.length > 0 ? undefined : enabledCount === 0 ? "no_domain_sources" : "no_domain_entities";
+
   return {
-    output: { attempted, stored: fresh.length, failures },
+    output: { attempted, stored: fresh.length, failures, queriesIssued, declinedReason },
     summary:
-      attempted.length === 0
-        ? "Domain retrieval skipped: no domain sources enabled."
-        : `Domain retrieval added ${fresh.length} documents from ${attempted.join(", ")}.`,
+      declinedReason === "no_domain_sources"
+        ? "Domain retrieval declined: no domain sources enabled."
+        : declinedReason === "no_domain_entities"
+          ? "Domain retrieval declined: no compounds/proteins/genes named, and the goal is not usable as a database query."
+          : `Domain retrieval added ${fresh.length} documents from ${attempted.join(", ")} (${queriesIssued} quer${queriesIssued === 1 ? "y" : "ies"}, ${failures.length} failure(s)).`,
   };
 }
 

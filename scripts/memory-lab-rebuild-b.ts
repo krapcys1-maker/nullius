@@ -81,6 +81,9 @@ async function main() {
       bVariant: variant,
       benchmarkStatus: "INFRA_ONLY",
       event: { script: "memory-lab-rebuild-b.ts", phase: "destroy+recreate only", existedBefore, existsAfterRecreate },
+      // Bank create/delete/list only — no retain(), so no fact extraction.
+      costUsd: 0,
+      costBasis: "ZERO_BY_CONSTRUCTION",
       note: "Destroy+recreate-empty portability proof completed at $0. Reseed not run (no --confirm-paid-spend).",
     });
     return;
@@ -129,7 +132,13 @@ async function main() {
     recordCount: toSeed.length,
     benchmarkStatus: "INFRA_ONLY",
     event: { script: "memory-lab-rebuild-b.ts", phase: "full reseed", retained, errors, missing: missing.length, extra: extra.length },
-    note: `Full destroy -> recreate -> reseed(${toSeed.length}) portability proof. missing=${missing.length} extra=${extra.length}`,
+    // `retained` real, billed provider.retain() calls happened above — the
+    // script's own --confirm-paid-spend gate says so. The per-call cost is
+    // not returned by retain(), so this row cannot carry the real figure;
+    // recording 0 as MEASURED would put a paid reseed in the ledger as free.
+    costUsd: 0,
+    costBasis: "UNMEASURED",
+    note: `Full destroy -> recreate -> reseed(${toSeed.length}) portability proof. missing=${missing.length} extra=${extra.length}. ${retained} billed retain() calls, cost not accounted.`,
   });
 }
 

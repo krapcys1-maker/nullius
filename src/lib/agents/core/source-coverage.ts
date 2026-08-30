@@ -314,7 +314,35 @@ export async function getProviderCoverage(
   }
 
   const required = new Set(planRequiredSources(requiredClasses));
-  const all = new Set<SourceId>([...required, ...merged.keys()]);
+
+  // Enabled evidence-capable providers belong in this list even when no pass
+  // ever recorded them.
+  //
+  // The set used to be `required ∪ merged.keys()`, and merged.keys() holds
+  // only providers some pass actually wrote a record for. So a provider that
+  // was enabled and never searched at all was absent from the returned array
+  // entirely — and assessSourceCoverage's fallback, `coverage.filter(c =>
+  // c.enabled)`, cannot see a provider that is not in `coverage`. That
+  // fallback exists precisely to catch "the run enabled a source and drew a
+  // conclusion without it", and the one case it most needed to catch was the
+  // one case structurally unable to reach it: pubmed completes, github is
+  // enabled but the pass hit its source budget before reaching it, github
+  // appears nowhere, missingProviders is empty, and coverage reads COMPLETE
+  // about a corpus that never included a line of code. That is the
+  // 2026-08-25 incident's exact shape, inside the function written to
+  // prevent it.
+  //
+  // Scoped to evidence-capable providers — the union of
+  // EVIDENCE_CLASS_PROVIDERS — rather than every enabled source. Domain
+  // sources (chembl, uniprot, alphafold) can produce no evidence class, and
+  // DomainRetrievalAgent legitimately declines when the goal names no entity
+  // to look up. Including them would leave any run with a domain source
+  // enabled permanently INCOMPLETE for correctly doing nothing, which is the
+  // same defect pointing the other way.
+  const evidenceCapable = new Set<SourceId>(Object.values(EVIDENCE_CLASS_PROVIDERS).flat());
+  const enabledCapable = [...evidenceCapable].filter((sid) => isEnabled(sourceConfig, sid));
+
+  const all = new Set<SourceId>([...required, ...enabledCapable, ...merged.keys()]);
 
   return [...all].map((sid) => {
     const rec = merged.get(sid);

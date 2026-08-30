@@ -684,7 +684,7 @@ function ChatThread({
 
         {showHypotheses && hypotheses.length > 0 && (
           <ArtifactCard title={`Hypotheses (${hypotheses.length})`}>
-            <HypothesisList hypotheses={hypotheses} />
+            <HypothesisList hypotheses={hypotheses} runIsTerminal={isTerminal} />
           </ArtifactCard>
         )}
 

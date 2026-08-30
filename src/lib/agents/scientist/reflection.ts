@@ -28,16 +28,53 @@ const CritiqueSchema = z.object({
   retrievalNeeded: z.array(z.string()).optional().default([]),
 });
 
+/**
+ * Why this critique pass legitimately produced nothing.
+ *
+ * Same contract as GenerationAgent/RankingAgent/EvolutionAgent (see
+ * src/lib/agents/core/verification.ts): only an explicit sentinel makes a
+ * zero-result pass verifiable as a success, and a bare zero must still fail.
+ *
+ * `no_eligible_hypotheses` is deliberately narrower than "no hypotheses": it
+ * means the run HAS hypotheses but every one has already moved past the
+ * critique-eligible statuses (a previous pass rejected them all, or ranking
+ * moved them to `debated`). A run holding no hypotheses at all is not a
+ * decline — it is Generation having failed upstream — and gets no sentinel, so
+ * the verifier keeps failing it.
+ */
+export type ReflectionDecline = "no_eligible_hypotheses" | "invalid_hypothesis_ids";
+
 export async function runReflection(
   ctx: AgentInvocation,
-): Promise<AgentExecResult<{ critiqued: number; revisions: number }>> {
+): Promise<
+  AgentExecResult<{ critiqued: number; revisions: number; declinedReason?: ReflectionDecline }>
+> {
   const hyps = await prisma.hypothesis.findMany({
     where: { runId: ctx.run.id, status: { in: ["generated", "clustered", "evolved"] } },
     take: 30,
     orderBy: { overallScore: "desc" },
   });
   if (hyps.length === 0) {
-    return { output: { critiqued: 0, revisions: 0 }, summary: "No hypotheses to reflect on." };
+    // This early return used to carry no sentinel at all, and the
+    // ReflectionAgent verifier counted hypotheses RUN-WIDE across a status
+    // allowlist that includes `rejected`, `debated` and `selected`. So a
+    // second reflection pass over a run whose hypotheses had all been rejected
+    // found nothing to critique, made no model call, returned zeros — and
+    // verified as plain "ok" on the strength of rows an earlier pass had
+    // written. The supervisor recorded another completed reflection pass and
+    // the run went on believing its hypotheses had been critiqued twice.
+    const totalHypotheses = await prisma.hypothesis.count({ where: { runId: ctx.run.id } });
+    return {
+      output: {
+        critiqued: 0,
+        revisions: 0,
+        declinedReason: totalHypotheses > 0 ? "no_eligible_hypotheses" : undefined,
+      },
+      summary:
+        totalHypotheses > 0
+          ? `No hypotheses eligible for critique: all ${totalHypotheses} have already moved past generated/clustered/evolved.`
+          : "No hypotheses to reflect on.",
+    };
   }
 
   const provider = ModelRouter.for("hypothesisCritique");
@@ -151,8 +188,20 @@ export async function runReflection(
         ]
       : [];
 
+  // `critiqued` counts what the MODEL claimed; `revisions` counts what was
+  // durably written. They come apart when every returned hypothesisId is
+  // absent from this run — the `validIds` guard above then skips every
+  // critique and not one score is updated. That pass reported
+  // `critiqued: 4, revisions: 0` and verified as "ok", because the verifier
+  // re-derived success from run-wide hypothesis statuses that predate the
+  // task. Same shape EvolutionAgent already names `invalid_parent_ids`: the
+  // agent did produce output, none of it could be applied, and that must not
+  // masquerade either as work done or as an agent that did nothing.
+  const declinedReason: ReflectionDecline | undefined =
+    revisions === 0 && data.critiques.length > 0 ? "invalid_hypothesis_ids" : undefined;
+
   return {
-    output: { critiqued: data.critiques.length, revisions },
+    output: { critiqued: data.critiques.length, revisions, declinedReason },
     summary: `Critiqued ${data.critiques.length} hypotheses; updated ${revisions}.`,
     recommendations,
   };

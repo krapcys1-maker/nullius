@@ -782,7 +782,10 @@ type FinalizeReason = "max_iterations" | "max_runtime" | "max_cost" | "blocked_b
  */
 const PARTIAL_REPORT_OVERSHOOT_FACTOR = 1.25;
 
-async function finalizeWithLimit(runId: string, sessionId: string, reason: FinalizeReason, detail?: string) {
+// Exported for tests/partial-report-verification.test.ts: this path writes the
+// run's final artifact and is otherwise reachable only through a full
+// runSession loop, which is why the fabricated `passed: true` below survived.
+export async function finalizeWithLimit(runId: string, sessionId: string, reason: FinalizeReason, detail?: string) {
   const isBlocked = reason === "blocked_by_repeated_failure";
   const errorValue = isBlocked ? `blocked_by_repeated_failure:${detail ?? "unknown"}` : `budget_limit:${reason}`;
   const title = isBlocked ? "Run blocked: repeated failure" : `Budget limit hit: ${reason}`;
@@ -848,7 +851,7 @@ async function finalizeWithLimit(runId: string, sessionId: string, reason: Final
     });
     await startTask(task.id);
     const ac = new AbortController();
-    await runMetaReview({
+    const metaResult = await runMetaReview({
       run,
       session,
       task: { id: task.id, runId, sessionId },
@@ -856,11 +859,37 @@ async function finalizeWithLimit(runId: string, sessionId: string, reason: Final
       partial: true,
       limitReason: errorValue,
     });
-    await completeTask({
-      taskId: task.id,
-      output: { partial: true, reason, detail },
-      verificationResult: { passed: true, reason: `partial report: ${errorValue}` } as unknown as Record<string, unknown>,
-    });
+    // Verified, not asserted.
+    //
+    // This wrote `{ passed: true }` unconditionally, without ever calling
+    // verifyTask. runMetaReview returning normally is not evidence a report
+    // exists: it can persist nothing and still resolve. The partial report is
+    // the artifact a human actually reads at the end of a limit-stopped run, so
+    // a hardcoded pass here is a fabricated verification on the run's single
+    // most load-bearing output — and it is the one MetaReview dispatch that the
+    // real verifier never saw. MetaReviewAgent's verifier counts FinalReport
+    // rows created since this task started; it is a cheap local query.
+    const verifier = await verifyTask(runId, task.id, "MetaReviewAgent", metaResult);
+    if (verifier.passed) {
+      await completeTask({
+        taskId: task.id,
+        output: { partial: true, reason, detail },
+        verificationResult: verifier as unknown as Record<string, unknown>,
+      });
+    } else {
+      await failTask(task.id, verifier.reason, {
+        verificationResult: verifier as unknown as Record<string, unknown>,
+      });
+      await emitEvent({
+        runId,
+        sessionId,
+        taskId: task.id,
+        agentName: "MetaReviewAgent",
+        eventType: "task_failed",
+        title: "Partial report produced nothing",
+        message: verifier.reason,
+      });
+    }
   } catch (err) {
     logger.error({ err, runId }, "partial report failed");
   }

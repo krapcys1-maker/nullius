@@ -71,6 +71,22 @@ export interface RecallTraceInput {
   runId: string;
   query: string;
   aResult: RecallResult;
+  /**
+   * The canonical ids that actually reached a prompt, if the caller knows
+   * them at this point. Omit (or pass null) when injection has not happened
+   * yet — that records NULL, meaning "not established", and
+   * recordRecallInjection() fills it in once it is.
+   *
+   * This used to be `aResult.items` — retrieval was written into the
+   * injection column. Recall succeeding and injection happening are exactly
+   * the two things pilot V2 proved can come apart: recall returned 20
+   * records, buildContextBlock's shared budget dropped the whole block, and
+   * no agent ever saw it. computeWriteReuseAudit() reads this column as
+   * "records ever injected into A's context", so the audit built to detect
+   * that failure would have reported full injection and healthy reuse
+   * through the exact run where nothing was injected at all.
+   */
+  injectedIds?: string[] | null;
 }
 
 /** Never throws. Zero-cost no-op when Memory Lab is disabled. */
@@ -87,7 +103,8 @@ export async function recordRecallTrace(input: RecallTraceInput): Promise<void> 
     let experimentalVersion: string | null = null;
 
     if (isShadowModeEnabled()) {
-      experimentalVersion = `hindsight:${bankIdForVariant(getDefaultBVariant())}`;
+      const bankLabel = `hindsight:${bankIdForVariant(getDefaultBVariant())}`;
+      experimentalVersion = bankLabel;
       try {
         const bResult = await getTraceProvider().recall(input.query);
         bRetrievedIds = bResult.items.map(canonicalId);
@@ -95,6 +112,14 @@ export async function recordRecallTrace(input: RecallTraceInput): Promise<void> 
         bContextTokens = Math.ceil(bResult.items.reduce((s, i) => s + i.record.content.length, 0) / 4);
         bLatencyMs = bResult.latencyMs;
       } catch (err) {
+        // There is no column for "B was asked and could not answer", and
+        // leaving experimentalVersion as the plain bank label made a failed
+        // B recall write the same row shape as a B recall that legitimately
+        // returned nothing but null-vs-[] on bRetrievedIds. Marking the
+        // version string is the only place this distinction can be durable
+        // without a migration; nothing parses this column, it is documented
+        // as a free-text provider identity.
+        experimentalVersion = `${bankLabel} (RECALL_FAILED)`;
         logger.warn({ err: err instanceof Error ? err.message : String(err) }, "recordRecallTrace: B-side recall failed — A-side trace still recorded");
       }
     }
@@ -111,7 +136,9 @@ export async function recordRecallTrace(input: RecallTraceInput): Promise<void> 
         experimentalVersion,
         aRetrievedIds: input.aResult.items.map(canonicalId),
         aScores: input.aResult.items.map((i) => i.score ?? null),
-        aInjectedIds: input.aResult.empty ? [] : input.aResult.items.map(canonicalId),
+        // undefined -> SQL NULL -> "injection not established for this trace".
+        // Never derived from what was retrieved. See RecallTraceInput.injectedIds.
+        aInjectedIds: input.injectedIds ?? undefined,
         aContextTokens,
         aLatencyMs: input.aResult.latencyMs,
         bRetrievedIds: bRetrievedIds ?? undefined,
@@ -123,6 +150,34 @@ export async function recordRecallTrace(input: RecallTraceInput): Promise<void> 
     });
   } catch (err) {
     logger.warn({ err: err instanceof Error ? err.message : String(err), runId: input.runId }, "recordRecallTrace failed — production recall path unaffected");
+  }
+}
+
+/**
+ * Records, after the fact, which canonical ids actually made it into the
+ * cached prompt context for a run — the only moment at which injection is a
+ * fact rather than an assumption.
+ *
+ * Called by ensureRunMemoryContext() once the ResearchRunMemoryContext row
+ * is committed. If no RECALL trace row exists for the run (the trace write
+ * failed, or Memory Lab was off when the trace ran), this is a logged no-op:
+ * it must never invent a row, because a synthetic row carrying only
+ * injection facts would look like a recall that never happened.
+ *
+ * Never throws.
+ */
+export async function recordRecallInjection(runId: string, injectedIds: string[]): Promise<void> {
+  if (!isMemoryLabEnabled()) return;
+  try {
+    const { count } = await prisma.memoryLabSessionTrace.updateMany({
+      where: { sessionId: runId, phase: "RECALL" },
+      data: { aInjectedIds: injectedIds },
+    });
+    if (count === 0) {
+      logger.warn({ runId, injected: injectedIds.length }, "recordRecallInjection: no RECALL trace row to attach injection to — injection stays unrecorded rather than being fabricated");
+    }
+  } catch (err) {
+    logger.warn({ err: err instanceof Error ? err.message : String(err), runId }, "recordRecallInjection failed — aInjectedIds stays NULL (unknown), never a guess");
   }
 }
 

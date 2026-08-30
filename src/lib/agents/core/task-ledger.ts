@@ -55,14 +55,34 @@ export interface CompleteTaskInput {
   verificationResult?: Record<string, unknown>;
 }
 
+/**
+ * Marks a task `completed`.
+ *
+ * `verificationResult` is the only durable record of whether anything checked
+ * this task's work, and it was optional: omitting it left the column NULL, and
+ * a NULL is what a task that was never verified and a task whose verifier row
+ * simply wasn't passed through both look like. Every audit script in this repo
+ * reads exactly this kind of column to answer "was this checked?", and a NULL
+ * answers "no idea" while reading as "nothing to report".
+ *
+ * A caller that supplies nothing now gets an explicit `verified: false` record
+ * instead of a hole. Nothing in production reads this field to make a decision,
+ * so this is a change to what the run can prove afterwards, not to control flow.
+ */
 export async function completeTask({ taskId, output, verificationResult }: CompleteTaskInput) {
+  const verification =
+    verificationResult ??
+    ({
+      verified: false,
+      reason: "completeTask was called without a verification result — this task's work was never checked",
+    } satisfies Record<string, unknown>);
   return prisma.agentTask.update({
     where: { id: taskId },
     data: {
       status: "completed",
       completedAt: new Date(),
       output: (output ?? undefined) as any,
-      verificationResult: (verificationResult ?? undefined) as any,
+      verificationResult: verification as any,
     },
   });
 }
@@ -90,6 +110,15 @@ export async function failTask(taskId: string, reason: string, opts?: FailTaskOp
   });
 }
 
+/**
+ * NOTE on `completedAt` in this file: `failTask`, `blockTask` and
+ * `cancelPendingTasksForSession` all stamp it, so on an AgentTask row it means
+ * "reached a terminal state at", NOT "finished its work at". Every query that
+ * treats it as the latter must also filter `status: "completed"` — as
+ * `evidence-freshness.ts` and `stagnation.ts` correctly do. A query that orders
+ * or counts on `completedAt` alone will count failures, blocks and
+ * cancellations as completed work.
+ */
 export async function blockTask(taskId: string, reason: string) {
   return prisma.agentTask.update({
     where: { id: taskId },

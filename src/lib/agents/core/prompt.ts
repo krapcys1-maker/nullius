@@ -37,6 +37,15 @@ export async function runAgentJson<TSchema extends ZodTypeAny>(
     maxTokens: opts.maxTokens,
     temperature: opts.temperature,
     signal: opts.signal,
-    ctx: opts.ctx,
+    // ModelCallContext.runId is optional (calibration scripts call providers
+    // with no run), and both providers skip writing the ModelCall row entirely
+    // when it is absent — `if (ctx?.runId)`. An agent that passed a ctx without
+    // it would therefore spend real money that never appears in ModelCall at
+    // all: not as an unknown cost, not as a zero, but as no row, so neither
+    // getModelCostUsd() nor scripts/cost-guard.ts could ever see it. Every
+    // agent call has a runId by construction (it is a required option here);
+    // this makes the model-call log inherit it rather than depend on each
+    // caller remembering to repeat it.
+    ctx: { ...opts.ctx, runId: opts.ctx.runId ?? opts.runId },
   });
 }

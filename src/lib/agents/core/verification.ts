@@ -1,5 +1,8 @@
 import type { SourceType } from "@prisma/client";
 import { prisma } from "@/lib/db/prisma";
+// Type-only: supervisor.ts does not import this module, and erasing the import
+// at compile time keeps it that way no matter what either file grows into.
+import type { SupervisorScientistName } from "./supervisor";
 
 export interface VerifyResult {
   passed: boolean;
@@ -23,7 +26,21 @@ export type TaskOutput = { output?: unknown } | undefined;
  * Per-agent verification predicates. The harness will refuse to mark a task
  * completed if its predicate returns passed=false.
  */
-export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: TaskOutput) => Promise<VerifyResult>> = {
+/**
+ * Every agent the supervisor can dispatch, plus CompletionAssessorAgent, which
+ * the harness dispatches directly.
+ *
+ * Typed as an exhaustive Record rather than `Record<string, …>` so that adding
+ * an agent to SupervisorScientistName without adding a verifier here is a
+ * compile error. That is the only check that actually holds: a runtime guard
+ * fires when the agent runs, which is after its paid call.
+ */
+type VerifiableAgentName = SupervisorScientistName | "CompletionAssessorAgent";
+
+export const VERIFIERS: Record<
+  VerifiableAgentName,
+  (runId: string, taskId: string, result?: TaskOutput) => Promise<VerifyResult>
+> = {
   InitializerAgent: async (runId) => {
     const memCount = await prisma.agentMemory.count({
       where: { runId, memoryType: { in: ["objective", "plan", "decision"] } },
@@ -99,15 +116,57 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: 
     return { passed: true, reason: "ok", details: { sourceCount: sources } };
   },
 
-  DomainRetrievalAgent: async (runId, taskId) => {
+  DomainRetrievalAgent: async (runId, taskId, result) => {
+    // This predicate could not fail. Every branch returned passed:true — so a
+    // pass in which ChEMBL, UniProt and AlphaFold each returned HTTP 500 for
+    // every query verified as "ok" with docCount 0, the circuit breaker never
+    // saw the outage, and the run's durable record said the domain databases
+    // had been searched and held nothing. That is the same defect
+    // LiteratureRetrievalAgent above was fixed for, in the one agent nobody
+    // had checked.
+    //
+    // Scoped to THIS task, like every other verifier here. Counting run-wide
+    // would make the all-failed branch unreachable the moment any earlier pass
+    // had stored a single domain document.
+    const startedAt = await taskStartTime(taskId);
     const docs = await prisma.sourceDocument.count({
-      where: { runId, sourceType: { in: ["chembl", "uniprot", "alphafold"] } },
+      where: {
+        runId,
+        sourceType: { in: ["chembl", "uniprot", "alphafold"] },
+        createdAt: { gte: startedAt },
+      },
     });
     const calls = await prisma.toolCall.count({ where: { runId, taskId } });
-    if (docs === 0 && calls === 0) {
-      return { passed: true, reason: "Domain retrieval skipped (no relevant tools)." };
+    const callFailures = await prisma.toolCall.count({
+      where: { runId, taskId, error: { not: null } },
+    });
+
+    // Source adapters handle their own transport errors and return them in
+    // `failures` rather than throwing; logToolCall writes those into `error`
+    // (see tools/registry.ts), so an all-failed pass is visible here as
+    // calls === callFailures.
+    if (calls > 0 && calls === callFailures && docs === 0) {
+      return {
+        passed: false,
+        reason: `All ${calls} domain source call(s) failed; no domain documents were retrieved.`,
+        details: { calls, callFailures },
+      };
     }
-    return { passed: true, reason: "ok", details: { docCount: docs } };
+
+    if (calls === 0) {
+      // Only the exact sentinel counts, never a bare zero. runDomainRetrieval
+      // sets one when no domain source is enabled, or when none of them had a
+      // usable query (no compounds/proteins/genes named and the goal is task
+      // prose, not a database subject). Anything else that reaches zero calls
+      // without saying why is a malfunction.
+      const declined = (result?.output as { declinedReason?: string } | undefined)?.declinedReason;
+      if (declined === "no_domain_sources" || declined === "no_domain_entities") {
+        return { passed: true, reason: `Domain retrieval declined: ${declined}.`, details: { declined } };
+      }
+      return { passed: false, reason: "Domain retrieval issued no source calls and gave no reason." };
+    }
+
+    return { passed: true, reason: "ok", details: { docCount: docs, calls, callFailures } };
   },
 
   GenerationAgent: async (runId, taskId, result) => {
@@ -132,22 +191,67 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: 
     return { passed: true, reason: "ok", details: { count: created } };
   },
 
-  ProximityAgent: async (runId) => {
-    const hyps = await prisma.hypothesis.findMany({
-      where: { runId },
-      select: { id: true, clusterId: true },
+  ProximityAgent: async (runId, taskId, result) => {
+    // Scoped to THIS pass. The clustered count was run-wide, so once any
+    // earlier pass had written clusterIds, a later pass that clustered nothing
+    // at all — the model returned no clusters, or every cluster cited
+    // hypothesis ids absent from the run — read those earlier rows and
+    // verified as "ok". `updatedAt` is what moves when runProximity's
+    // updateMany assigns a clusterId, so it is what scopes this pass's work.
+    const startedAt = await taskStartTime(taskId);
+    const total = await prisma.hypothesis.count({ where: { runId } });
+    const clustered = await prisma.hypothesis.count({
+      where: { runId, clusterId: { not: null }, updatedAt: { gte: startedAt } },
     });
-    if (hyps.length === 0) {
-      return { passed: false, reason: "No hypotheses to cluster." };
-    }
-    const clustered = hyps.filter((h) => h.clusterId).length;
     if (clustered === 0) {
+      const output = result?.output as
+        | { declinedReason?: string; droppedForBadIds?: number }
+        | undefined;
+      const declined = output?.declinedReason;
+      // Only the exact sentinel counts, never a bare zero.
+      if (declined === "no_candidates" && total === 0) {
+        return {
+          passed: true,
+          reason: "Proximity declined: no hypotheses to cluster.",
+          details: { declined, total },
+        };
+      }
+      if (declined === "invalid_hypothesis_ids") {
+        // The model produced clusters and every one cited hypothesis ids that
+        // do not exist in this run. That is a real failure and must fail — but
+        // reporting it as "did not assign any clusterIds" hides a prompt
+        // problem behind an agent that looks idle. Same rule as
+        // EvolutionAgent's invalid_parent_ids below.
+        return {
+          passed: false,
+          reason: `Proximity produced ${output?.droppedForBadIds ?? "some"} cluster(s), all citing hypothesis ids absent from this run.`,
+          details: { declined, dropped: output?.droppedForBadIds },
+        };
+      }
+      if (total === 0) {
+        return { passed: false, reason: "No hypotheses to cluster." };
+      }
       return { passed: false, reason: "Proximity agent did not assign any clusterIds." };
     }
-    return { passed: true, reason: "ok", details: { clustered, total: hyps.length } };
+    return { passed: true, reason: "ok", details: { clustered, total } };
   },
 
-  ReflectionAgent: async (runId) => {
+  ReflectionAgent: async (runId, taskId, result) => {
+    // Scoped to THIS pass, and that is the whole point of the change.
+    //
+    // The count below was RUN-WIDE over a status allowlist that includes
+    // `generated`, `rejected`, `debated` and `selected` — i.e. over every
+    // status a hypothesis can hold at any point after Generation. So the
+    // predicate answered "does this run contain hypotheses?", never "did this
+    // pass critique any?". A second ReflectionAgent dispatch over a run whose
+    // hypotheses had all been rejected found nothing eligible, made no model
+    // call, wrote nothing, and verified as plain "ok" on rows the FIRST pass
+    // had written. The supervisor counted another reflection pass and the run
+    // proceeded believing its hypotheses had been critiqued twice.
+    //
+    // runReflection's write-back is a prisma.hypothesis.update per critique,
+    // so `updatedAt` moves for exactly the hypotheses this pass touched.
+    //
     // "rejected" belongs in this allowlist: runReflection() (reflection.ts)
     // writes status "rejected" for any hypothesis whose critique recommends
     // rejecting it, and "clustered" otherwise — those are the only two
@@ -160,11 +264,34 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: 
     // cmt8artz60001wwojguqdzky1): 4/4 hypotheses correctly rejected for
     // lacking measured evidence, verifier failed 3x on identical
     // fingerprint, circuit breaker stopped the run.
+    const startedAt = await taskStartTime(taskId);
     const reflected = await prisma.hypothesis.count({
-      where: { runId, status: { in: ["clustered", "debated", "evolved", "selected", "generated", "rejected"] } },
+      where: {
+        runId,
+        updatedAt: { gte: startedAt },
+        status: { in: ["clustered", "debated", "evolved", "selected", "generated", "rejected"] },
+      },
     });
-    if (reflected === 0) return { passed: false, reason: "No hypotheses to critique." };
-    return { passed: true, reason: "ok" };
+    if (reflected === 0) {
+      const declined = (result?.output as { declinedReason?: string } | undefined)?.declinedReason;
+      // Only the exact sentinel counts, never a bare zero. runReflection sets
+      // `no_eligible_hypotheses` only when the run HAS hypotheses and every one
+      // has already moved past generated/clustered/evolved — a genuine
+      // nothing-to-do. A run holding no hypotheses at all gets no sentinel and
+      // keeps failing here, because that is Generation having failed upstream.
+      if (declined === "no_eligible_hypotheses") {
+        return { passed: true, reason: `Reflection declined: ${declined}.`, details: { declined } };
+      }
+      if (declined === "invalid_hypothesis_ids") {
+        return {
+          passed: false,
+          reason: "Reflection produced critiques, all citing hypothesis ids absent from this run.",
+          details: { declined },
+        };
+      }
+      return { passed: false, reason: "No hypotheses to critique." };
+    }
+    return { passed: true, reason: "ok", details: { reflected } };
   },
 
   VerificationAgent: async (runId, taskId, result) => {
@@ -261,16 +388,56 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: 
   },
 };
 
+/**
+ * The instant this task began, used to scope every "did THIS pass do work?"
+ * count in this file.
+ *
+ * The missing-row fallback used to be `now - 24h`, which is the widest
+ * possible window: with no task row, every scoped count silently became a
+ * run-wide count and every scoped verifier passed on rows some earlier pass
+ * had written. That is the defect this whole file guards against, sitting in
+ * the helper the guards depend on.
+ *
+ * `now` is the safe direction instead: a task whose row cannot be read is not
+ * a task whose work can be confirmed, so the scoped counts come back zero and
+ * the verifier fails. verifyTask is only ever called with a taskId the harness
+ * created moments earlier, so this fires only when something is genuinely
+ * wrong.
+ */
 async function taskStartTime(taskId: string): Promise<Date> {
   const t = await prisma.agentTask.findUnique({
     where: { id: taskId },
     select: { startedAt: true, createdAt: true },
   });
-  return t?.startedAt ?? t?.createdAt ?? new Date(Date.now() - 1000 * 60 * 60 * 24);
+  return t?.startedAt ?? t?.createdAt ?? new Date();
 }
 
 export async function verifyTask(runId: string, taskId: string, agentName: string, result?: TaskOutput): Promise<VerifyResult> {
-  const fn = VERIFIERS[agentName];
-  if (!fn) return { passed: true, reason: "no verifier registered" };
+  const fn = (VERIFIERS as Record<string, (typeof VERIFIERS)[VerifiableAgentName] | undefined>)[agentName];
+
+  // An unregistered agent must FAIL, not pass.
+  //
+  // This line used to read `return { passed: true, reason: "no verifier
+  // registered" }` — the purest instance of this codebase's recurring defect,
+  // sitting inside the function whose entire job is to catch it. "We did not
+  // check" was returned as "the check succeeded", and the harness then marked
+  // the task completed, the supervisor counted the pass, and the run advanced
+  // on work nothing had confirmed.
+  //
+  // Safe to fail closed because it is currently unreachable: every name in
+  // SupervisorScientistName, plus CompletionAssessorAgent, has a verifier
+  // above, and the exhaustive Record type is what keeps that true. So the only
+  // way to arrive here is a new agent added without one — precisely the case
+  // that must stop the run rather than sail through it. The failure is loud
+  // and names the fix.
+  if (!fn) {
+    return {
+      passed: false,
+      reason:
+        `No verifier is registered for "${agentName}", so nothing confirmed this task did its work. ` +
+        `Add an entry to VERIFIERS in src/lib/agents/core/verification.ts.`,
+      details: { agentName, registered: Object.keys(VERIFIERS) },
+    };
+  }
   return fn(runId, taskId, result);
 }

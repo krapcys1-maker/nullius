@@ -65,7 +65,7 @@ import { shadowCompareRecall } from "@/lib/memory-lab/shadow";
 import { mirrorCanonicalRecordToB } from "@/lib/memory-lab/sync";
 import { indexCanonicalRecordInB } from "@/lib/memory-lab/hindsight-sync";
 import { isHindsightIndexSyncEnabled } from "@/lib/memory-lab/config";
-import { recordRecallTrace, recordRetainTrace } from "@/lib/memory-lab/trace";
+import { recordRecallTrace, recordRecallInjection, recordRetainTrace } from "@/lib/memory-lab/trace";
 import type { MemoryRecordInput, RecallResultItem } from "./types";
 
 const PRIOR_CONTEXT_LABEL =
@@ -154,7 +154,14 @@ export async function ensureRunMemoryContext(runId: string, researchGoal: string
   // — same fire-and-forget, self-guarding shape as the shadow call above,
   // independent of it. Records even when `result` is empty, same reasoning
   // as the shadow call.
-  void recordRecallTrace({ runId, query: researchGoal, aResult: result }).catch(() => {});
+  // Awaited, not voided: recordRecallTrace() is documented never to throw
+  // (every failure is caught and warn-logged inside it), so awaiting cannot
+  // fail the recall path — and it removes the race with
+  // recordRecallInjection() below, which updates the row this call creates.
+  // No injectedIds yet: nothing has been injected at this point, and the
+  // column stays NULL ("not established") rather than being filled with what
+  // was merely retrieved.
+  await recordRecallTrace({ runId, query: researchGoal, aResult: result });
 
   // A degraded recall is not an empty one, and must leave a durable mark. The
   // run is about to proceed without prior memory; if that is invisible, the
@@ -180,6 +187,17 @@ export async function ensureRunMemoryContext(runId: string, researchGoal: string
   const contextHash = createHash("sha256").update(contextText).digest("hex");
   const tokenEstimate = Math.ceil(contextText.length / 4); // same heuristic as the truncation budget below
 
+  const recordIds = result.items.map((i) => i.record.canonicalId ?? i.record.id);
+  // formatPriorContext hard-truncates at the char budget, so the tail of
+  // `result.items` may not be in `contextText` at all — recording all of them
+  // as injected would be the same overstatement one layer down, and a
+  // budget-driven truncation dropping recalled content is literally pilot V2's
+  // finding. Derive the injected set from the block that actually exists.
+  // (A record whose content is a substring of another's would be counted as
+  // present; that errs toward inclusion and is noted rather than hidden.)
+  const injectedIds = result.items
+    .filter((i) => contextText.includes(i.record.content))
+    .map((i) => i.record.canonicalId ?? i.record.id);
   try {
     await prisma.researchRunMemoryContext.create({
       data: {
@@ -187,12 +205,16 @@ export async function ensureRunMemoryContext(runId: string, researchGoal: string
         // The canonical id, not the engine's. See MemoryRecord.canonicalId:
         // storing the engine id made this column unjoinable and therefore
         // useless for the only question it answers.
-        recordIds: result.items.map((i) => i.record.canonicalId ?? i.record.id),
+        recordIds,
         contextText,
         contextHash,
         tokenEstimate,
       },
     });
+    // Only now is injection a fact: the block getPriorMemoryContext() will
+    // serve to GenerationAgent exists and holds these records. Anything
+    // recorded as "injected" before this line would be recording a plan.
+    void recordRecallInjection(runId, injectedIds).catch(() => {});
   } catch (err) {
     // A duplicate-key error here means a concurrent call already won the
     // race (two InitializerAgent attempts recalling near-simultaneously) —

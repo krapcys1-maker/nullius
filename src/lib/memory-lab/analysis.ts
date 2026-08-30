@@ -32,6 +32,15 @@ import { prisma } from "@/lib/db/prisma";
 export interface WriteReuseAuditResult {
   /** How many RECALL-phase trace rows exist at all — 0 means nothing here is meaningful yet. */
   recallTraceCount: number;
+  /**
+   * RECALL traces whose `aInjectedIds` is NULL — recall happened but whether
+   * anything reached a prompt was never established (trace.ts records NULL
+   * until recordRecallInjection() confirms it). Every injection figure below
+   * is computed over `recallTraceCount - tracesWithUnknownInjection` traces
+   * only; when this equals recallTraceCount, "0 injections" means "not
+   * measured", not "nothing was injected".
+   */
+  tracesWithUnknownInjection: number;
   totalCanonicalRecords: number;
   /** Records ever injected into A's context at least once, by dedupHash. */
   distinctRecordsInjectedA: number;
@@ -55,8 +64,16 @@ export async function computeWriteReuseAudit(): Promise<WriteReuseAuditResult> {
   ]);
 
   const injectionCounts = new Map<string, number>();
+  let tracesWithUnknownInjection = 0;
   for (const trace of recallTraces) {
-    const ids = Array.isArray(trace.aInjectedIds) ? (trace.aInjectedIds as unknown[]).filter((x): x is string => typeof x === "string") : [];
+    if (!Array.isArray(trace.aInjectedIds)) {
+      // NULL, not an empty list. Counted, never silently folded into "zero
+      // injected" — that conflation is what made this audit unable to see
+      // the one failure it exists to detect.
+      tracesWithUnknownInjection++;
+      continue;
+    }
+    const ids = (trace.aInjectedIds as unknown[]).filter((x): x is string => typeof x === "string");
     for (const id of ids) injectionCounts.set(id, (injectionCounts.get(id) ?? 0) + 1);
   }
 
@@ -71,6 +88,7 @@ export async function computeWriteReuseAudit(): Promise<WriteReuseAuditResult> {
 
   return {
     recallTraceCount: recallTraces.length,
+    tracesWithUnknownInjection,
     totalCanonicalRecords,
     distinctRecordsInjectedA,
     totalInjectionEventsA,

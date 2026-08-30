@@ -78,13 +78,42 @@ describe("classifyResearchTarget", () => {
     expect(result.reason).toContain("reopen condition");
   });
 
-  it("[4] an OPEN request with no unresolved dependency can enter the next run as TESTABLE_NOW", () => {
+  it("[4] an OPEN request with no unresolved dependency and confirmed capabilities can enter the next run as TESTABLE_NOW", () => {
     const result = classifyResearchTarget(
-      target({ atomicMechanism: "semantic entropy escalation gate", targetsRequestId: "req-1" }),
+      // requiredCapabilities is stated, and every entry is CAN_TEST_NOW in the
+      // contract. TESTABLE_NOW must be earned by capabilities the envelope
+      // actually confirms — it used to be reachable with `[]`, i.e. by naming
+      // no capabilities at all (see the empty-set test below).
+      target({ atomicMechanism: "semantic entropy escalation gate", targetsRequestId: "req-1", requiredCapabilities: ["retrieval", "embeddings"] }),
       BASE_CONTRACT,
     );
     expect(result.status).toBe("TESTABLE_NOW");
     expect(result.matchedResearchRequest?.requestId).toBe("req-1");
+  });
+
+  it("an OPEN request whose target names NO capabilities is never TESTABLE_NOW — an empty requirement list is not a satisfied one", () => {
+    const result = classifyResearchTarget(
+      target({ atomicMechanism: "semantic entropy escalation gate", targetsRequestId: "req-1", requiredCapabilities: [] }),
+      BASE_CONTRACT,
+    );
+    expect(result.status).toBe("TESTABLE_WITH_PRECONDITION");
+    expect(result.status).not.toBe("TESTABLE_NOW");
+    expect(result.reason).toContain("no requiredCapabilities were stated");
+  });
+
+  it("a contract with an empty testability envelope confirms nothing, and says so as the reason", () => {
+    // The generic per-capability path already reaches UNCERTAIN here (an
+    // absent entry is treated as unconfirmed), so this is a diagnostics fix,
+    // not a behaviour fix: the reason now names the empty envelope instead of
+    // reporting a per-capability lookup that never had anything to look in.
+    const emptyEnvelope: AamrContract = { ...BASE_CONTRACT, testabilityEnvelope: { entries: [] } };
+    const result = classifyResearchTarget(
+      target({ atomicMechanism: "semantic entropy escalation gate", targetsRequestId: "req-1", requiredCapabilities: ["retrieval"] }),
+      emptyEnvelope,
+    );
+    expect(result.status).toBe("TESTABLE_WITH_PRECONDITION");
+    expect(result.uncertainCapabilities).toContain("retrieval");
+    expect(result.reason).toContain("testability envelope has no entries");
   });
 
   it("[5] WAITING_FOR_EXPERIMENT does not launch a run for a gap with an unresolved dependency", () => {
@@ -110,6 +139,18 @@ describe("classifyResearchTarget", () => {
   it("no contract opinion at all yields UNKNOWN, not a guessed status", () => {
     const result = classifyResearchTarget(target({ atomicMechanism: "something entirely unrelated" }), BASE_CONTRACT);
     expect(result.status).toBe("UNKNOWN");
+  });
+
+  it("capability uncertainty on a target with no matched gap/request stays UNKNOWN — it must not be upgraded to a runnable status", () => {
+    // TESTABLE_WITH_PRECONDITION is one of the two statuses allowed to become
+    // a run's target (see [2]). Capability uncertainty alone must not confer
+    // it on a target the contract has no opinion about.
+    const result = classifyResearchTarget(
+      target({ atomicMechanism: "something entirely unrelated", requiredCapabilities: ["frozen-local-embedding-model"] }),
+      BASE_CONTRACT,
+    );
+    expect(result.status).toBe("UNKNOWN");
+    expect(result.uncertainCapabilities).toContain("frozen-local-embedding-model");
   });
 });
 

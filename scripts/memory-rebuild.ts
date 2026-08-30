@@ -214,15 +214,28 @@ async function main() {
   // Verify, rather than trusting the counter above. The script has previously
   // reported "written: 245" while writing to the wrong table entirely.
   const coverage = await checkBankCoverage(bankId, expected);
-  console.log(`verified present in bank: ${coverage.present.length}/${expected.length}`);
+  console.log(
+    `verified present in bank: ${coverage.present.length}/${expected.length}` +
+      `${coverage.unknown.length > 0 ? ` (${coverage.unknown.length} could not be checked)` : ""} — ${coverage.verdict}`,
+  );
 
-  if (failures.length > 0 || coverage.missing.length > 0) {
+  // COVERAGE_COMPLETE is the only pass. NOTHING_CHECKED (zero records were
+  // retained, so zero were verified) and COVERAGE_UNKNOWN (the bank could not
+  // be asked) both used to fall through the `missing.length > 0` test and
+  // print "rebuild verified complete" over a bank that had been deleted and
+  // never repopulated.
+  if (failures.length > 0 || coverage.verdict !== "COVERAGE_COMPLETE") {
     console.error(
-      `\nREBUILD INCOMPLETE — bank "${bankId}" is missing ${coverage.missing.length} record(s)` +
-        `${failures.length > 0 ? ` and ${failures.length} write(s) failed` : ""}.`,
+      `\nREBUILD INCOMPLETE — bank "${bankId}": ${coverage.verdict}, ${coverage.missing.length} record(s) missing` +
+        `${coverage.unknown.length > 0 ? `, ${coverage.unknown.length} unverifiable` : ""}` +
+        `${failures.length > 0 ? `, ${failures.length} write(s) failed` : ""}.`,
     );
+    if (coverage.verdict === "NOTHING_CHECKED") {
+      console.error("  nothing was retained, so nothing was verified — the bank is empty or the replay set was.");
+    }
     for (const f of failures.slice(0, 5)) console.error(`  write error: ${f}`);
     for (const m of coverage.missing.slice(0, 5)) console.error(`  missing: ${m}`);
+    for (const u of coverage.unknown.slice(0, 5)) console.error(`  unverifiable: ${u}`);
     console.error("Re-run this script to replay; it is idempotent.");
     await prisma.$disconnect();
     process.exit(1);

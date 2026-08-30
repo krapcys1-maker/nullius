@@ -8,6 +8,7 @@
  * documented explicitly, not hidden inside a magic number.
  */
 import { prisma } from "@/lib/db/prisma";
+import type { BenchmarkRegime } from "./benchmark-schema";
 
 export interface ReadinessMetrics {
   canonicalRecords: number;
@@ -53,6 +54,40 @@ export interface ReadinessResult {
   verdict: ReadinessVerdict;
   recommendedBenchmarkMode: "MODE_A_STATIC" | "MODE_B_LONGITUDINAL" | null;
   reasoning: string[];
+  /**
+   * BenchmarkRegime names for which this store currently holds ZERO gold
+   * data. A benchmark scores 0 on these regimes and that 0 is not a result:
+   * it says the regime had nothing to test, not that the system under test
+   * failed it.
+   *
+   * The verdict is a record-count-and-calendar-spread gate; it says nothing
+   * about which regimes are populated, even though every count needed to
+   * answer that is already in `metrics` and was being discarded. A run that
+   * spends money benchmarking SUPERSESSION against a store with zero
+   * supersession examples produces a confident, wrong number.
+   */
+  unmeasurableRegimes: BenchmarkRegime[];
+}
+
+/**
+ * Which regimes are structurally untestable given these metrics. Pure; only
+ * covers the regimes whose gold data ReadinessMetrics actually counts —
+ * regimes not listed here are not thereby measurable, only unassessed by
+ * this function.
+ */
+export function unmeasurableRegimesFor(metrics: ReadinessMetrics): BenchmarkRegime[] {
+  const out: BenchmarkRegime[] = [];
+  if (metrics.canonicalRecords === 0) out.push("SINGLE_HOP", "LONG_TAIL", "DISTRACTION");
+  if (metrics.supersessionExamples === 0) out.push("SUPERSESSION", "STALE_STATE");
+  if (metrics.contradictionExamples === 0) out.push("CONTRADICTION");
+  if (metrics.negativeEvidence === 0) out.push("FAILURE_RECALL");
+  if (metrics.finalHypotheses === 0) out.push("DECISION_RATIONALE");
+  if (metrics.dependencyChains === 0) out.push("DEPENDENCY");
+  if (metrics.repeatedSourceIdFamilies === 0) out.push("PROVENANCE");
+  if (metrics.repeatedMechanismFamilies === 0) out.push("ENTITY_ASSOCIATION");
+  if (metrics.sourceRuns < 2) out.push("DUPLICATE_WORK");
+  if (metrics.longHorizonCoverageDays === 0) out.push("TEMPORAL");
+  return out;
 }
 
 function countGroupsWithMultipleMembers(values: (string | null)[]): number {
@@ -150,13 +185,20 @@ export async function computeReadinessMetrics(): Promise<ReadinessMetrics> {
 export function decideVerdict(metrics: ReadinessMetrics): ReadinessResult {
   const t = READINESS_THRESHOLDS;
   const reasoning: string[] = [];
+  const unmeasurableRegimes = unmeasurableRegimesFor(metrics);
+  if (unmeasurableRegimes.length > 0) {
+    reasoning.push(
+      `${unmeasurableRegimes.length} benchmark regime(s) have ZERO gold data in this store and cannot be scored — ` +
+        `a 0 on them would mean "nothing to test", not "the system failed": ${unmeasurableRegimes.join(", ")}`,
+    );
+  }
 
   const meetsStaticFloor = metrics.canonicalRecords >= t.minRecordsForStatic && metrics.longHorizonCoverageDays >= t.minCoverageDaysForStatic;
   if (!meetsStaticFloor) {
     reasoning.push(
       `canonicalRecords=${metrics.canonicalRecords} (need >=${t.minRecordsForStatic}) and/or longHorizonCoverageDays=${metrics.longHorizonCoverageDays.toFixed(2)} (need >=${t.minCoverageDaysForStatic}) below the static-benchmark floor`,
     );
-    return { metrics, verdict: "TOO_EARLY_FOR_MEANINGFUL_BENCHMARK", recommendedBenchmarkMode: null, reasoning };
+    return { metrics, verdict: "TOO_EARLY_FOR_MEANINGFUL_BENCHMARK", recommendedBenchmarkMode: null, reasoning, unmeasurableRegimes };
   }
 
   const meetsLongitudinalBar =
@@ -168,13 +210,13 @@ export function decideVerdict(metrics: ReadinessMetrics): ReadinessResult {
     reasoning.push(
       `supersessionExamples=${metrics.supersessionExamples}, contradictionExamples=${metrics.contradictionExamples}, longHorizonCoverageDays=${metrics.longHorizonCoverageDays.toFixed(2)} all clear the longitudinal bar`,
     );
-    return { metrics, verdict: "READY_FOR_LONGITUDINAL_BENCHMARK", recommendedBenchmarkMode: "MODE_B_LONGITUDINAL", reasoning };
+    return { metrics, verdict: "READY_FOR_LONGITUDINAL_BENCHMARK", recommendedBenchmarkMode: "MODE_B_LONGITUDINAL", reasoning, unmeasurableRegimes };
   }
 
   reasoning.push(
     `static floor met (canonicalRecords=${metrics.canonicalRecords}, coverage=${metrics.longHorizonCoverageDays.toFixed(2)}d) but longitudinal bar not met: supersessionExamples=${metrics.supersessionExamples} (need >=${t.minSupersessionForLongitudinal}), contradictionExamples=${metrics.contradictionExamples} (need >=${t.minContradictionForLongitudinal}), coverage need >=${t.minCoverageDaysForLongitudinal}d`,
   );
-  return { metrics, verdict: "READY_FOR_STATIC_BENCHMARK", recommendedBenchmarkMode: "MODE_A_STATIC", reasoning };
+  return { metrics, verdict: "READY_FOR_STATIC_BENCHMARK", recommendedBenchmarkMode: "MODE_A_STATIC", reasoning, unmeasurableRegimes };
 }
 
 export async function checkReadiness(): Promise<ReadinessResult> {
