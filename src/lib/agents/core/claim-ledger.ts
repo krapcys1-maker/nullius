@@ -1,5 +1,50 @@
 import { prisma } from "@/lib/db/prisma";
-import { hasReadableContent, maxEvidenceClassForSource, classRank, type EvidenceClass } from "./source-coverage";
+import {
+  hasReadableContent,
+  maxEvidenceClassForSource,
+  classRank,
+  ARTIFACT_DEPTHS,
+  type ArtifactDepth,
+  type EvidenceClass,
+} from "./source-coverage";
+import { repoFullName } from "@/lib/agents/scientist/verification";
+
+/**
+ * The deepest inspection each repository received in this run, keyed by
+ * "owner/name".
+ *
+ * VerificationAgent stores its inspections in its own task output. Nothing
+ * read them back: the ledger derived an evidence class from the stored
+ * SourceDocument alone, which for a code host is capped at REPO_CLAIM however
+ * much of the repository was actually read. That is issue #2 — a successful
+ * code inspection did not raise the evidence class of the claim it supported.
+ *
+ * Deepest wins: several verification passes may inspect the same repository
+ * with different vocabularies, and one pass finding the mechanism is not
+ * undone by another that did not.
+ */
+async function inspectionDepthByRepo(runId: string): Promise<Map<string, ArtifactDepth>> {
+  const tasks = await prisma.agentTask.findMany({
+    where: { runId, agentName: "VerificationAgent" },
+    select: { output: true },
+  });
+
+  const deepest = new Map<string, ArtifactDepth>();
+  for (const t of tasks) {
+    const inspections = (t.output as { codeInspections?: unknown } | null)?.codeInspections;
+    if (!Array.isArray(inspections)) continue;
+    for (const i of inspections) {
+      if (!i || typeof i !== "object") continue;
+      const { repo, depth } = i as { repo?: unknown; depth?: unknown };
+      if (typeof repo !== "string" || typeof depth !== "string") continue;
+      if (!ARTIFACT_DEPTHS.includes(depth as ArtifactDepth)) continue;
+      const d = depth as ArtifactDepth;
+      const prev = deepest.get(repo);
+      if (!prev || ARTIFACT_DEPTHS.indexOf(d) > ARTIFACT_DEPTHS.indexOf(prev)) deepest.set(repo, d);
+    }
+  }
+  return deepest;
+}
 
 /**
  * Claim ledger: what does the corpus, taken together, say about each claim?
@@ -71,11 +116,16 @@ function stanceOf(entry: Omit<ClaimLedgerEntry, "stance">): ClaimStance {
 }
 
 export async function buildClaimLedger(runId: string): Promise<ClaimLedger> {
-  const rows = await prisma.evidence.findMany({
-    where: { runId },
-    orderBy: { createdAt: "asc" },
-    include: { source: { select: { id: true, title: true, sourceType: true, abstract: true } } },
-  });
+  const [rows, depthByRepo] = await Promise.all([
+    prisma.evidence.findMany({
+      where: { runId },
+      orderBy: { createdAt: "asc" },
+      // `url` is needed to resolve a source back to the repository an
+      // inspection reported on — the two are matched on "owner/name".
+      include: { source: { select: { id: true, title: true, sourceType: true, abstract: true, url: true } } },
+    }),
+    inspectionDepthByRepo(runId),
+  ]);
 
   const grouped = new Map<string, ClaimLedgerEntry>();
 
@@ -119,7 +169,10 @@ export async function buildClaimLedger(runId: string): Promise<ClaimLedger> {
     if (r.supportType === "supports") {
       entry.support.push(ref);
       if (contentRead) entry.anyContentRead = true;
-      const cls = maxEvidenceClassForSource(r.source);
+      // A repository this run actually opened and read counts as what was
+      // read, not as what its README asserts about itself.
+      const repo = r.source.sourceType === "github" ? repoFullName(r.source.url, r.source.title) : null;
+      const cls = maxEvidenceClassForSource(r.source, repo ? depthByRepo.get(repo) : undefined);
       if (entry.bestEvidenceClass == null || classRank(cls) < classRank(entry.bestEvidenceClass)) {
         entry.bestEvidenceClass = cls;
       }

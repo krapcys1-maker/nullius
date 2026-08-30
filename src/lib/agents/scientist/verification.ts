@@ -13,8 +13,14 @@ import type { AgentInvocation, AgentExecResult } from "./context";
 /** Bounds GitHub API usage per verification pass. */
 const MAX_REPOS_INSPECTED = 3;
 
-/** Extracts "owner/name" from a GitHub URL, falling back to the stored title. */
-function repoFullName(url: string | null | undefined, title: string): string | null {
+/**
+ * Extracts "owner/name" from a GitHub URL, falling back to the stored title.
+ *
+ * Exported because the claim ledger has to resolve a SourceDocument back to
+ * the repository an inspection reported on, and both sides must agree on that
+ * mapping or an inspection silently fails to reach the claim it supports.
+ */
+export function repoFullName(url: string | null | undefined, title: string): string | null {
   const fromUrl = url?.match(/github\.com\/([^/]+\/[^/#?]+)/)?.[1];
   if (fromUrl) return fromUrl.replace(/\.git$/, "");
   return /^[\w.-]+\/[\w.-]+$/.test(title) ? title : null;

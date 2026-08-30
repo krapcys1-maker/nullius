@@ -32,6 +32,10 @@ vi.mock("@/lib/db/prisma", () => ({
     sourceDocument: { findMany: vi.fn().mockResolvedValue([]) },
     completionAssessment: { findFirst: vi.fn().mockResolvedValue(null) },
     agentMemory: { findMany: vi.fn().mockResolvedValue([]) },
+    // Read by the claim ledger to find how deeply each repository was actually
+    // inspected — see tests/inspection-raises-evidence-class.test.ts. These
+    // cases are about the verdict gate, so no inspections is the right fixture.
+    agentTask: { findMany: vi.fn().mockResolvedValue([]) },
     finalReport: {
       create: vi.fn(async (args: any) => {
         createdReports.push(args.data);

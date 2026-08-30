@@ -111,18 +111,49 @@ export function hasReadableContent(source: { abstract?: string | null }): boolea
  * luck. A title tells you a work exists and what its authors called it; that is
  * a claim about the work, never a measured result.
  */
-export function maxEvidenceClassForSource(source: {
-  abstract?: string | null;
-  sourceType?: string | null;
-}): EvidenceClass {
-  if (!hasReadableContent(source)) {
-    // Title-only. For a code host that is the repository's self-description;
-    // for a paper index it is the paper's own title. Both are claims.
-    return source.sourceType === "github" ? "REPO_CLAIM" : "PAPER_CLAIM";
-  }
-  // We hold the abstract/README text: still the source describing itself, so a
-  // measured result may be *reported* but has not been independently checked.
-  return source.sourceType === "github" ? "REPO_CLAIM" : "PAPER_CLAIM";
+export function maxEvidenceClassForSource(
+  source: {
+    abstract?: string | null;
+    sourceType?: string | null;
+  },
+  /**
+   * How deeply this source's artifact was actually examined, when a code
+   * inspection ran against it.
+   *
+   * Without this the function saw only the stored README and the provider
+   * name, so a GitHub source was capped at REPO_CLAIM no matter what had been
+   * read from it. Run cmtff3izu (V13, 2026-08-30) inspected
+   * artemMprokhorov/hippograph-pro to depth BENCHMARK_FOUND, matching
+   * reciprocal rank fusion in real code at src/rrf_fusion.py:22 — and the
+   * report still concluded "no code was read" and returned no qualifying
+   * candidate for the retrieval-anchor failure mode. The evidence had been
+   * obtained and could not reach the claim it supported.
+   *
+   * Only a depth that required reading code can raise the class:
+   * code-inspection.ts assigns CODE_INSPECTED / BENCHMARK_FOUND exclusively
+   * when its own verification passed (a mechanism phrase outside a comment, a
+   * comment corroborated by code beside it, or two distinct mechanistic terms
+   * in code). REPO_FOUND and README_READ both map to REPO_CLAIM, so a shallow
+   * inspection cannot promote anything.
+   */
+  inspectedDepth?: ArtifactDepth,
+): EvidenceClass {
+  // Title-only is the source describing itself; so is holding its full
+  // README or abstract. A measured result may be *reported* there, but
+  // reporting it is not the same as it having been checked.
+  const fromSource: EvidenceClass = source.sourceType === "github" ? "REPO_CLAIM" : "PAPER_CLAIM";
+  if (!inspectedDepth) return fromSource;
+
+  // Only a depth that required reading the artifact may promote. REPO_FOUND
+  // and README_READ both ceiling at REPO_CLAIM, which outranks PAPER_CLAIM on
+  // this ladder — so comparing ranks alone would let a shallow, unverified
+  // look promote a paper to a repository claim. The rule is not "take the
+  // stronger of the two"; it is "reading the code is worth more than the
+  // README, and nothing else here is worth anything".
+  const fromDepth = ceilingForDepth(inspectedDepth);
+  if (classRank(fromDepth) >= classRank("REPO_CLAIM")) return fromSource;
+
+  return classRank(fromDepth) < classRank(fromSource) ? fromDepth : fromSource;
 }
 
 export function classRank(cls: EvidenceClass): number {
