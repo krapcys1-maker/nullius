@@ -73,6 +73,27 @@ export class SafeJsonError extends Error {
 const LENGTH_STOP_REASONS = new Set(["length", "max_tokens"]);
 
 /**
+ * How much more room a retry gets after the previous attempt was cut off at
+ * the ceiling, and the hard stop on that escalation.
+ *
+ * Retrying a length-truncation at the same ceiling cannot succeed: the model
+ * needed more room than it had, and nothing about asking again changes that.
+ * The repair path made it strictly worse — it prepends the truncated output to
+ * the prompt, so the retry has *more* input and the same output budget.
+ *
+ * Observed in run cmtfahu4h (V12, 2026-08-30): VerificationAgent,
+ * finishReason "length", completionTokens 9000/9000, attempts 2. Both attempts
+ * hit exactly the ceiling and the task failed, costing two of the run's
+ * twenty-five iterations to a retry that was decided before it was sent.
+ *
+ * The cap keeps a genuinely runaway generation from escalating without bound —
+ * an agent that cannot finish at 2x its calibrated budget has a prompt problem,
+ * not a ceiling problem, and should fail so that shows up.
+ */
+const LENGTH_RETRY_MULTIPLIER = 1.6;
+const LENGTH_RETRY_CEILING_FACTOR = 2;
+
+/**
  * safeGenerateJSON
  *
  * 1) Asks the provider for JSON.
@@ -107,17 +128,34 @@ export async function safeGenerateJSON<TSchema extends ZodTypeAny>(
     signal: opts.signal,
   };
 
+  let currentMaxTokens = maxTokens;
+
   while (attempts <= maxRetries) {
     attempts++;
     let userPrompt = baseOpts.userPrompt;
 
-    if (attempts > 1 && repair) {
+    const truncatedLastTime = lastFinishReason ? LENGTH_STOP_REASONS.has(lastFinishReason) : false;
+
+    if (attempts > 1 && truncatedLastTime) {
+      // Give it the room it ran out of, and send the ORIGINAL prompt. The
+      // repair prompt would append the truncated output, spending input tokens
+      // to re-describe a failure whose only cause was insufficient output
+      // budget — the one retry shape guaranteed not to help.
+      currentMaxTokens = Math.min(
+        Math.ceil(currentMaxTokens * LENGTH_RETRY_MULTIPLIER),
+        maxTokens * LENGTH_RETRY_CEILING_FACTOR,
+      );
+      logger.warn(
+        { attempts, agent: opts.ctx?.agentName, from: maxTokens, to: currentMaxTokens },
+        "safeJSON: previous attempt hit the length ceiling; retrying with more room",
+      );
+    } else if (attempts > 1 && repair) {
       // Ask the model to repair its previous attempt.
       userPrompt = repairPrompt(opts.userPrompt, lastRaw, lastError);
     }
 
     const res = await opts.provider.generateJSON(
-      { ...baseOpts, userPrompt },
+      { ...baseOpts, userPrompt, maxTokens: currentMaxTokens },
       opts.ctx,
     );
     lastRaw = res.text;
@@ -160,7 +198,11 @@ export async function safeGenerateJSON<TSchema extends ZodTypeAny>(
 
   const diagnostics = classifyFailure({
     finishReason: lastFinishReason,
-    maxTokens,
+    // The ceiling actually in force on the final attempt, not the one
+    // originally configured. Reporting the configured value would say
+    // "9000/9000" for an attempt that ran at 14400 and still overflowed,
+    // pointing the next reader at the wrong number to raise.
+    maxTokens: currentMaxTokens,
     completionTokens: lastCompletionTokens,
     raw: lastRaw,
     extracted: lastExtracted,
