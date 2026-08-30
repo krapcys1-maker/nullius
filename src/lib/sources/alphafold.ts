@@ -63,7 +63,7 @@ export async function alphafoldHealth(): Promise<SourceHealth> {
     const res = await fetchWithRetry(
       `${BASE}/P04637`,
       { method: "GET" },
-      { acceptHeader: "application/json" },
+      { acceptHeader: "application/json", expectOk: false },
     );
     return { ok: res.ok, message: res.ok ? "ok" : `HTTP ${res.status}`, latencyMs: Date.now() - t0 };
   } catch (err) {

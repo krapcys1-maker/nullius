@@ -69,7 +69,7 @@ export async function chemblSearch(input: SourceSearchInput): Promise<SourceSear
 export async function chemblHealth(): Promise<SourceHealth> {
   const t0 = Date.now();
   try {
-    const res = await fetchWithRetry(`${BASE}/status.json`, { method: "GET" }, { acceptHeader: "application/json" });
+    const res = await fetchWithRetry(`${BASE}/status.json`, { method: "GET" }, { acceptHeader: "application/json", expectOk: false });
     return { ok: res.ok, message: res.ok ? "ok" : `HTTP ${res.status}`, latencyMs: Date.now() - t0 };
   } catch (err) {
     return { ok: false, message: err instanceof Error ? err.message : String(err), latencyMs: Date.now() - t0 };

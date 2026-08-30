@@ -74,7 +74,7 @@ export async function crossrefHealth(): Promise<SourceHealth> {
     const res = await fetchWithRetry(
       `${BASE}?query=cell&rows=1`,
       { method: "GET" },
-      { acceptHeader: "application/json" },
+      { acceptHeader: "application/json", expectOk: false },
     );
     return { ok: res.ok, message: res.ok ? "ok" : `HTTP ${res.status}`, latencyMs: Date.now() - t0 };
   } catch (err) {

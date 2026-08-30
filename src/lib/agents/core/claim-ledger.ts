@@ -7,7 +7,7 @@ import {
   type ArtifactDepth,
   type EvidenceClass,
 } from "./source-coverage";
-import { repoFullName } from "@/lib/agents/scientist/verification";
+import { repoFullNameOf } from "@/lib/sources/code-inspection";
 
 /**
  * The deepest inspection each repository received in this run, keyed by
@@ -171,7 +171,7 @@ export async function buildClaimLedger(runId: string): Promise<ClaimLedger> {
       if (contentRead) entry.anyContentRead = true;
       // A repository this run actually opened and read counts as what was
       // read, not as what its README asserts about itself.
-      const repo = r.source.sourceType === "github" ? repoFullName(r.source.url, r.source.title) : null;
+      const repo = r.source.sourceType === "github" ? repoFullNameOf(r.source.url, r.source.title) : null;
       const cls = maxEvidenceClassForSource(r.source, repo ? depthByRepo.get(repo) : undefined);
       if (entry.bestEvidenceClass == null || classRank(cls) < classRank(entry.bestEvidenceClass)) {
         entry.bestEvidenceClass = cls;

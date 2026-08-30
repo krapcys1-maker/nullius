@@ -80,7 +80,7 @@ export async function uniprotHealth(): Promise<SourceHealth> {
     const res = await fetchWithRetry(
       `${BASE}?query=insulin&size=1&format=json`,
       { method: "GET" },
-      { acceptHeader: "application/json" },
+      { acceptHeader: "application/json", expectOk: false },
     );
     return { ok: res.ok, message: res.ok ? "ok" : `HTTP ${res.status}`, latencyMs: Date.now() - t0 };
   } catch (err) {

@@ -474,3 +474,145 @@ export function describeInspection(r: CodeInspectionResult): string {
   }
   return `${r.repo}: ${scope}, found ${r.matches.length} match(es). Verified — ${r.verdictReason ?? "no reason recorded"}`;
 }
+
+/**
+ * A source that might be a code repository worth opening.
+ * Deliberately structural, so the selector can be tested without a database.
+ */
+export interface InspectableSource {
+  title: string;
+  url?: string | null;
+  abstract?: string | null;
+  sourceType?: string | null;
+}
+
+/** A repository chosen for inspection, with the score that chose it. */
+export interface RepoSelection {
+  repo: string;
+  source: InspectableSource;
+  score: number;
+  /** True when a previous pass in this run already inspected it. */
+  seenBefore: boolean;
+}
+
+/**
+ * Whole-word containment, without building a regex from untrusted term text.
+ *
+ * A trailing "s" on the text counts as the same word: the vocabulary comes
+ * from plan queries written in the singular ("agent memory") while a README
+ * writes the plural ("Conversational Agents"). Without this, microsoft/SeCom
+ * scored below a scratch repository on a corpus its own abstract describes.
+ * Only that one suffix — anything more becomes stemming, and stemming is how
+ * "rank" starts matching "ranking" and a single generic word carries a verdict.
+ */
+function containsWord(haystack: string, word: string): boolean {
+  let from = 0;
+  for (;;) {
+    const at = haystack.indexOf(word, from);
+    if (at === -1) return false;
+    const before = at === 0 ? "" : haystack[at - 1];
+    const isWordChar = (c: string) => c !== "" && /[a-z0-9]/.test(c);
+    if (!isWordChar(before)) {
+      const after = haystack[at + word.length] ?? "";
+      if (!isWordChar(after)) return true;
+      // Allow exactly one trailing "s", and only if the word ends there.
+      if (after === "s" && !isWordChar(haystack[at + word.length + 1] ?? "")) return true;
+    }
+    from = at + 1;
+  }
+}
+
+/** Extracts "owner/name" from a GitHub URL, falling back to the stored title. */
+export function repoFullNameOf(url: string | null | undefined, title: string): string | null {
+  const fromUrl = url?.match(/github\.com\/([^/]+\/[^/#?]+)/)?.[1];
+  if (fromUrl) return fromUrl.replace(/\.git$/, "");
+  return /^[\w.-]+\/[\w.-]+$/.test(title) ? title : null;
+}
+
+/**
+ * Chooses which repositories to open, and in what order.
+ *
+ * The previous rule was `sources.filter(github).slice(0, 3)` over a list
+ * ordered by `createdAt desc` — the three most recently *retrieved*
+ * repositories, with no notion of relevance. That single line set the ceiling
+ * on the entire project: across 39 runs, 108 GitHub repositories were fetched
+ * and 15 were ever opened, and no claim in 29 final reports ever exceeded
+ * REPO_CLAIM, because REPO_CLAIM is all an unopened repository can support.
+ *
+ * Run cmtfhykdq (V14, 2026-08-30) is the clearest case. It retrieved
+ * microsoft/SeCom, artemMprokhorov/hippograph-pro and inite-ai/inite-brain-service
+ * — one for each failure mode under investigation — and opened none of them.
+ * It opened Muskansuman/AutoValuator-AI-LLM-Powered-Car-Price-Prediction-Assistant,
+ * because that arrived later. The report then stated that only REPO_CLAIM
+ * evidence existed for SeCom, which was true solely because nobody had looked.
+ *
+ * Two rules, in order:
+ *
+ *  1. A repository not yet inspected in this run outranks one already
+ *     inspected. V14 ran 25 verification passes and performed 75 inspections
+ *     across 5 distinct repositories — the same handful reopened fifteen times
+ *     each while seven others were never touched. Re-reading a repository with
+ *     the same vocabulary cannot produce a new verdict.
+ *
+ *  2. Within each group, rank by how much of the mechanism vocabulary appears
+ *     in the repository's own text. This is the same vocabulary the inspection
+ *     will then search the code for, so it is a direct estimate of "is this
+ *     worth opening", not a generic popularity or recency proxy. Phrases count
+ *     for more than single terms because a phrase is far less likely to match
+ *     incidentally — the same reasoning the inspection verdict itself uses.
+ *
+ * Ties keep the input order, so behaviour stays deterministic for a given
+ * source list.
+ */
+export function selectReposForInspection(
+  sources: InspectableSource[],
+  vocabulary: MechanismVocabulary,
+  alreadyInspected: ReadonlySet<string>,
+  limit: number,
+): RepoSelection[] {
+  const phrases = vocabulary.phrases.map((p) => p.toLowerCase()).filter(Boolean);
+  const terms = vocabulary.terms.map((t) => t.toLowerCase()).filter(Boolean);
+
+  const scored: (RepoSelection & { order: number })[] = [];
+  const seenRepo = new Set<string>();
+
+  sources.forEach((s, order) => {
+    if (s.sourceType !== "github") return;
+    const repo = repoFullNameOf(s.url, s.title);
+    if (!repo || seenRepo.has(repo)) return;
+    seenRepo.add(repo);
+
+    const haystack = `${s.title} ${s.abstract ?? ""}`.toLowerCase();
+    let score = 0;
+    for (const p of phrases) {
+      if (haystack.includes(p)) {
+        score += 3;
+        continue;
+      }
+      // A phrase whose words are all present but not adjacent still means the
+      // repository is about that mechanism. Requiring literal adjacency scored
+      // microsoft/SeCom below a scratch repository: the plan phrase was
+      // "personalized conversational agent memory" and SeCom's README says
+      // "Personalized Conversational Agents … constructs conversational
+      // memory" — every word, none adjacent. Worth less than a literal hit,
+      // because scattered words can co-occur by chance; worth more than
+      // nothing, because they usually do not.
+      const words = p.split(/\s+/).filter((w) => w.length > 2);
+      if (words.length >= 2 && words.every((w) => containsWord(haystack, w))) score += 2;
+    }
+    // Word-boundary match so "rank" does not score on "ranking", and
+    // "temporal" does not score on "bitemporal"; a single term is weak
+    // evidence and must at least be the whole word.
+    for (const t of terms) if (containsWord(haystack, t)) score += 1;
+
+    scored.push({ repo, source: s, score, seenBefore: alreadyInspected.has(repo), order });
+  });
+
+  scored.sort((a, b) => {
+    if (a.seenBefore !== b.seenBefore) return a.seenBefore ? 1 : -1;
+    if (b.score !== a.score) return b.score - a.score;
+    return a.order - b.order;
+  });
+
+  return scored.slice(0, Math.max(0, limit)).map(({ order: _order, ...rest }) => rest);
+}

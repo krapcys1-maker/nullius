@@ -5,26 +5,56 @@ import { runAgentJson } from "@/lib/agents/core/prompt";
 import { writeMemory } from "@/lib/agents/core/memory";
 import { emitEvent } from "@/lib/agents/core/events";
 import { hasReadableContent, readRequiredEvidenceClasses } from "@/lib/agents/core/source-coverage";
-import { inspectRepository, describeInspection, type CodeInspectionResult } from "@/lib/sources/code-inspection";
+import {
+  inspectRepository,
+  describeInspection,
+  selectReposForInspection,
+  type CodeInspectionResult,
+} from "@/lib/sources/code-inspection";
 import { deriveMechanismTerms } from "@/lib/agents/core/mechanism-terms";
 import { extractTopicTerms } from "./relevance-gate";
 import type { AgentInvocation, AgentExecResult } from "./context";
 
 /** Bounds GitHub API usage per verification pass. */
-const MAX_REPOS_INSPECTED = 3;
+/**
+ * Repositories opened per verification pass.
+ *
+ * Raised from 3 after the audit of 2026-08-30. The cap was never the whole
+ * problem — selection took the three most recently *retrieved* repositories
+ * rather than the most relevant, so the cap fell on an arbitrary ordering. But
+ * 3 is also simply too few when a run retrieves a dozen candidates and the goal
+ * names three distinct failure modes; six lets each mode get a look even when
+ * one mode's candidates dominate the ranking.
+ */
+const MAX_REPOS_INSPECTED = 6;
 
 /**
- * Extracts "owner/name" from a GitHub URL, falling back to the stored title.
+ * Repositories any earlier verification pass in this run already opened.
  *
- * Exported because the claim ledger has to resolve a SourceDocument back to
- * the repository an inspection reported on, and both sides must agree on that
- * mapping or an inspection silently fails to reach the claim it supports.
+ * Read back from the durable task record rather than kept in memory, so a
+ * resumed run does not re-open what a previous session already read.
  */
-export function repoFullName(url: string | null | undefined, title: string): string | null {
-  const fromUrl = url?.match(/github\.com\/([^/]+\/[^/#?]+)/)?.[1];
-  if (fromUrl) return fromUrl.replace(/\.git$/, "");
-  return /^[\w.-]+\/[\w.-]+$/.test(title) ? title : null;
+async function inspectedReposForRun(runId: string): Promise<Set<string>> {
+  const tasks = await prisma.agentTask.findMany({
+    where: { runId, agentName: "VerificationAgent" },
+    select: { output: true },
+  });
+  const seen = new Set<string>();
+  for (const t of tasks) {
+    const inspections = (t.output as { codeInspections?: unknown } | null)?.codeInspections;
+    if (!Array.isArray(inspections)) continue;
+    for (const i of inspections) {
+      const repo = (i as { repo?: unknown } | null)?.repo;
+      if (typeof repo === "string") seen.add(repo);
+    }
+  }
+  return seen;
 }
+
+// "owner/name" resolution lives in code-inspection.ts as repoFullNameOf().
+// It was briefly duplicated here; the selector, the claim ledger and the
+// inspection must agree on that mapping exactly, and two copies of it is two
+// chances for an inspection to stop reaching the claim it supports.
 
 const EvidenceSchema = z.object({
   perHypothesis: z.array(
@@ -289,7 +319,6 @@ export async function runVerification(
   const needsCodeEvidence = requiredClasses.some((c) => c === "CODE_VERIFIED" || c === "REPO_ARTIFACT_VERIFIED");
   const inspections: CodeInspectionResult[] = [];
   if (needsCodeEvidence) {
-    const repoSources = sources.filter((s) => s.sourceType === "github").slice(0, MAX_REPOS_INSPECTED);
     // Mechanism vocabulary, NOT goal prose. extractTopicTerms(normalizedGoal)
     // returns the task description's most frequent words — validation run #3
     // searched code for ["failure","exactly","loss","remedy","temporal",
@@ -303,9 +332,50 @@ export async function runVerification(
       planQueries,
       hyps.map((h) => h.mechanism ?? "").filter(Boolean),
     );
-    for (const s of repoSources) {
-      const repo = repoFullName(s.url, s.title);
-      if (!repo) continue;
+
+    // Which repositories has this run already opened? Selection prefers ones
+    // it has not, because re-reading a repository with the same vocabulary
+    // cannot produce a new verdict — and used not to: run cmtfhykdq performed
+    // 75 inspections across 5 repositories while 7 others went untouched.
+    const alreadyInspected = await inspectedReposForRun(ctx.run.id);
+
+    // Every github source in the run, NOT the `sources` list above.
+    //
+    // That list is `take: 30, orderBy createdAt desc` — chosen to bound the
+    // verification prompt, which is the right constraint for a prompt and the
+    // wrong one for choosing what to open. It is the same recency truncation
+    // the ranked selector was written to remove, one layer higher and across
+    // all providers at once: with maxSources at 100, a run that retrieves more
+    // than 30 documents can never present an early-retrieved repository to the
+    // selector at all, however relevant. Ranking the tail is pointless if the
+    // tail was already discarded.
+    const repoCandidates = await prisma.sourceDocument.findMany({
+      where: { runId: ctx.run.id, sourceType: "github" },
+      select: { id: true, title: true, abstract: true, sourceType: true, url: true },
+    });
+    const selected = selectReposForInspection(repoCandidates, vocabulary, alreadyInspected, MAX_REPOS_INSPECTED);
+
+    await emitEvent({
+      runId: ctx.run.id,
+      sessionId: ctx.session.id,
+      taskId: ctx.task.id,
+      agentName: "VerificationAgent",
+      eventType: "info",
+      title: `Selected ${selected.length} repo(s) to inspect`,
+      // Naming what was NOT opened, and why, is the whole point: an unopened
+      // repository is why a claim stays at REPO_CLAIM, and that must be
+      // visible rather than inferred from a missing row.
+      message:
+        selected.map((r) => `${r.repo} (score ${r.score}${r.seenBefore ? ", re-read" : ""})`).join("; ") ||
+        "no github sources available",
+      payload: {
+        selected: selected.map((r) => ({ repo: r.repo, score: r.score, seenBefore: r.seenBefore })),
+        githubSourcesAvailable: repoCandidates.length,
+        cap: MAX_REPOS_INSPECTED,
+      },
+    });
+
+    for (const { repo } of selected) {
       const result = await inspectRepository(repo, vocabulary);
       inspections.push(result);
       await emitEvent({

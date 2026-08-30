@@ -6,6 +6,29 @@ export interface RetryOptions {
   timeoutMs?: number;
   userAgent?: string;
   acceptHeader?: string;
+  /**
+   * Throw on any non-2xx response. Defaults to TRUE, and that default is the
+   * point.
+   *
+   * This function used to throw only on 5xx and 429; every 4xx was returned as
+   * an ordinary Response. Five of the seven source adapters — openalex,
+   * crossref, pubmed, uniprot, chembl, i.e. three of the enabled-by-default
+   * providers — then went straight to `await res.json()` and read the field
+   * they wanted out of an error body:
+   *
+   *     const results = Array.isArray(json?.results) ? json.results : [];
+   *
+   * So an OpenAlex 403 (daily limit, rejected mailto) produced `documents: []`
+   * and `failures: []` — a clean "searched, found nothing". registry.ts then
+   * wrote the audit row with error = NULL, and literature.ts marked the
+   * provider `completed` and skipped it for the rest of the run. One rate-limit
+   * response permanently removed a provider and was recorded as a successful
+   * empty search.
+   *
+   * Opt-out is for callers that deliberately inspect the status themselves —
+   * the health() probes, which report reachability rather than consume a body.
+   */
+  expectOk?: boolean;
 }
 
 export async function fetchWithRetry(
@@ -16,6 +39,7 @@ export async function fetchWithRetry(
   const maxAttempts = opts.maxAttempts ?? 3;
   const baseDelayMs = opts.baseDelayMs ?? 600;
   const timeoutMs = opts.timeoutMs ?? 25_000;
+  const expectOk = opts.expectOk ?? true;
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const ctrl = new AbortController();
@@ -30,15 +54,31 @@ export async function fetchWithRetry(
           ...(init.headers ?? {}),
         },
       });
-      clearTimeout(timer);
+      // Deliberately NOT cleared here. fetch() resolves once headers arrive,
+      // so clearing at this point disarmed the deadline for every body read —
+      // `await res.json()` in all seven adapters ran with no timeout at all,
+      // and a provider that sent 200 headers then stalled would hang the
+      // retrieval loop forever, with no error thrown and no failure recorded.
+      // Letting the timer stand makes timeoutMs a total deadline; firing it
+      // after the caller has finished is a no-op.
       if (res.status >= 500 || res.status === 429) {
         const text = await res.text().catch(() => "");
+        clearTimeout(timer);
         lastErr = new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 200)}`);
         if (attempt < maxAttempts) {
           await sleep(baseDelayMs * Math.pow(2, attempt - 1));
           continue;
         }
         throw lastErr;
+      }
+      if (expectOk && !res.ok) {
+        const text = await res.text().catch(() => "");
+        clearTimeout(timer);
+        // 4xx is the provider telling us it did not answer the question. It is
+        // not a transient condition and must not be retried, but it must reach
+        // the caller's catch so it lands in `failures` rather than becoming an
+        // empty result set.
+        throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 200)}`);
       }
       return res;
     } catch (err) {

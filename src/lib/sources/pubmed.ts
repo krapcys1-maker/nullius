@@ -96,7 +96,7 @@ export async function pubmedHealth(): Promise<SourceHealth> {
   const t0 = Date.now();
   try {
     const url = `${BASE}/einfo.fcgi?${qs({ ...commonParams(), retmode: "json" })}`;
-    const res = await fetchWithRetry(url, { method: "GET" }, { acceptHeader: "application/json" });
+    const res = await fetchWithRetry(url, { method: "GET" }, { acceptHeader: "application/json", expectOk: false });
     const ok = res.ok;
     return { ok, message: ok ? "ok" : `HTTP ${res.status}`, latencyMs: Date.now() - t0 };
   } catch (err) {
