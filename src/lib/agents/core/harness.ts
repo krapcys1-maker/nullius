@@ -19,7 +19,7 @@ import { verifyTask } from "./verification";
 import { subscribeControl, type ControlMessage, type ControlSubscription } from "@/lib/realtime/control";
 import { isAbortError } from "@/lib/models/anthropic";
 import { getModelCostUsd } from "@/lib/runs/service";
-import { classifyError, classifyVerificationFailure } from "./circuit-breaker";
+import { classifyError, classifyVerificationFailure, ABORTED_KIND } from "./circuit-breaker";
 import { canAffordTask } from "./budget-reservation";
 
 interface AgentInvocationCtx {
@@ -285,18 +285,34 @@ export async function runSession({ runId }: RunSessionOpts): Promise<void> {
         // MetaReview dispatched at $0.1299/$0.1293 and settled at $0.1509).
         // Estimate this specific agent's cost and decline to start it when it
         // does not fit. Never raises a budget — only refuses to overshoot one.
-        if (fresh.maxModelCostUsd != null && action.kind === "schedule") {
-          const check = await canAffordTask(runId, action.agentName, fresh.maxModelCostUsd, spentUsdForDispatch);
+        // All three action kinds, not just "schedule". assess_completion runs
+        // CompletionAssessorAgent at 4000 maxTokens and produce_final_report
+        // runs MetaReviewAgent at 11000 — the two most expensive calls a run
+        // makes — and both bypassed this reservation entirely, leaving them
+        // gated only by the coarse already-spent check above. That is verbatim
+        // the incident this module was written for: $0.1290 spent against a
+        // $0.1293 cap, coarse gate passes, MetaReview dispatched with no
+        // estimate check, settles at $0.15 — 2.2x the configured cap.
+        const paidAgent: SupervisorScientistName | "CompletionAssessorAgent" | null =
+          action.kind === "schedule"
+            ? action.agentName
+            : action.kind === "assess_completion"
+              ? "CompletionAssessorAgent"
+              : action.kind === "produce_final_report"
+                ? "MetaReviewAgent"
+                : null;
+        if (fresh.maxModelCostUsd != null && paidAgent) {
+          const check = await canAffordTask(runId, paidAgent, fresh.maxModelCostUsd, spentUsdForDispatch);
           if (!check.allowed) {
             await emitEvent({
               runId,
               sessionId: session.id,
               agentName: "SupervisorAgent",
               eventType: "budget_limit",
-              title: `Task declined: insufficient budget for ${action.agentName}`,
+              title: `Task declined: insufficient budget for ${paidAgent}`,
               message: check.reason ?? "estimated cost exceeds remaining budget",
               payload: {
-                agentName: action.agentName,
+                agentName: paidAgent,
                 estimateUsd: check.estimate.estimateUsd,
                 basis: check.estimate.basis,
                 remainingUsd: check.remainingUsd,
@@ -616,7 +632,9 @@ async function runAndCommit(
       // Aborted by user (interrupt or skip). This is not a failure; the
       // supervisor will pick the next action on the next iteration.
       const reasonStr = signal.reason instanceof Error ? signal.reason.message : (signal.reason as string | undefined) ?? "interrupted";
-      await failTask(task.id, `aborted: ${reasonStr}`);
+      // Stamped with an explicit kind so the circuit breaker can exclude it:
+      // a user pressing skip is not the agent failing.
+      await failTask(task.id, `aborted: ${reasonStr}`, { failureKind: ABORTED_KIND });
       await emitEvent({
         runId: run.id,
         sessionId: session.id,

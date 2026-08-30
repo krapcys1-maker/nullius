@@ -409,11 +409,18 @@ export async function pickNextAction(run: ResearchRun, session: AgentSession): P
     const missing = (latestAssessment.missingWork as unknown as string[] | undefined) ?? [];
     const next =
       (latestAssessment.recommendedNextTasks as unknown as { agent?: string; reason?: string }[] | undefined) ?? [];
+    // `isDisabled`, not the raw `s.disabledAgents`. Every other site in this
+    // function goes through the local set, which carries the agents the
+    // stagnation guard switched off a few lines above. Reading the raw set
+    // here let the completion-assessor recovery path re-schedule
+    // LiteratureRetrievalAgent one step after `stagnation_detected` fired and
+    // the log said acquisition agents were disabled — resuming exactly the
+    // budget-burning loop the guard exists to end, while claiming it was off.
     const candidate = next.find(
       (n) =>
         n.agent &&
         isScientist(n.agent) &&
-        !s.disabledAgents.has(n.agent) &&
+        !isDisabled(n.agent as SupervisorScientistName) &&
         (n.agent !== "GenerationAgent" || hasGenerationHeadroom(s, run)),
     );
     if (candidate?.agent) {

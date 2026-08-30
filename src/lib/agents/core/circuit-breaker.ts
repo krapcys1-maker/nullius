@@ -2,6 +2,12 @@ import { prisma } from "@/lib/db/prisma";
 import { SafeJsonError, type SafeJsonDiagnostics } from "@/lib/models/safe-json";
 import { emitEvent } from "./events";
 
+/**
+ * Marks a task that a user interrupted or skipped, so the consecutive-failure
+ * tally can tell a deliberate user action from an agent that broke.
+ */
+export const ABORTED_KIND = "aborted";
+
 export type FailureKind = "transient" | "deterministic";
 
 export interface ClassifiedFailure {
@@ -112,6 +118,16 @@ export async function getConsecutiveFailureInfo(runId: string, agentName: string
   for (const t of recent) {
     if (lastReset && t.createdAt <= lastReset.createdAt) break;
     if (t.status !== "failed") break;
+    // A user interrupt or skip is a deliberate, successful user action, not an
+    // agent failing. Four skips on one agent used to trip the
+    // fingerprint-independent backstop and end the run with "1 consecutive
+    // null failures with fingerprint \"null\"" — a nonsense record of a run
+    // nobody's code broke.
+    //
+    // Keyed on the explicit "aborted" kind, NOT on a missing classification:
+    // a genuinely unclassified failure must still spend the stage budget and
+    // eventually open the circuit, which is what that backstop is for.
+    if (t.failureKind === ABORTED_KIND) continue;
     totalConsecutive++;
     if (sameFingerprintRunEnded) continue;
     if (count === 0) {

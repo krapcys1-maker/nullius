@@ -134,11 +134,19 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: 
     return { passed: true, reason: "ok" };
   },
 
-  VerificationAgent: async (runId, taskId) => {
+  VerificationAgent: async (runId, taskId, result) => {
     const evid = await prisma.evidence.count({
       where: { runId, createdAt: { gte: await taskStartTime(taskId) } },
     });
     if (evid === 0) {
+      // Same rule as RankingAgent and EvolutionAgent below: only the exact
+      // sentinel counts, never a bare zero. A pass that had hypotheses and
+      // sources and still produced nothing IS a malfunction and must still
+      // fail here.
+      const declined = (result?.output as { declinedReason?: string } | undefined)?.declinedReason;
+      if (declined === "no_candidates" || declined === "no_sources") {
+        return { passed: true, reason: `Verification declined: ${declined}.`, details: { declined } };
+      }
       return { passed: false, reason: "No evidence rows were produced." };
     }
     return { passed: true, reason: "ok", details: { evidence: evid } };
@@ -177,6 +185,20 @@ export const VERIFIERS: Record<string, (runId: string, taskId: string, result?: 
       const declined = (result?.output as { declinedReason?: string } | undefined)?.declinedReason;
       if (declined === "budget_exhausted" || declined === "no_candidates") {
         return { passed: true, reason: `Evolution declined: ${declined}.`, details: { declined } };
+      }
+      if (declined === "invalid_parent_ids") {
+        // The model produced hypotheses and every one cited a parent id that
+        // does not exist in this run, so none could be stored. Reporting this
+        // as "produced no new hypotheses" hid the real cause and, repeated
+        // three times, opened the circuit breaker. It is a real problem — but
+        // it is a prompt problem, and it must say so rather than masquerade as
+        // an agent that did nothing.
+        const dropped = (result?.output as { droppedForBadParents?: number } | undefined)?.droppedForBadParents;
+        return {
+          passed: false,
+          reason: `Evolution produced ${dropped ?? "some"} hypotheses, all citing parent ids absent from this run.`,
+          details: { declined, dropped },
+        };
       }
       return { passed: false, reason: "Evolution produced no new hypotheses." };
     }

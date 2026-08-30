@@ -28,11 +28,11 @@ const EvolveSchema = z.object({
   ).min(1),
 });
 
-type EvolutionDecline = "budget_exhausted" | "no_candidates";
+type EvolutionDecline = "budget_exhausted" | "no_candidates" | "invalid_parent_ids";
 
 export async function runEvolution(
   ctx: AgentInvocation,
-): Promise<AgentExecResult<{ evolvedCount: number; ids: string[]; declinedReason?: EvolutionDecline }>> {
+): Promise<AgentExecResult<{ evolvedCount: number; ids: string[]; declinedReason?: EvolutionDecline; droppedForBadParents?: number }>> {
   // Both early returns below are correct completions, not malfunctions: the
   // run's own state left nothing eligible to evolve. verification.ts used to
   // read only `evolved.length === 0` after the fact and could not distinguish

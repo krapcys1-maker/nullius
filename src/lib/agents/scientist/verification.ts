@@ -83,6 +83,8 @@ export async function runVerification(
     unsupported: number;
     /** Claims the evidence guard demoted for citing a source with no retrieved content. */
     downgradedClaims: number;
+    /** Set when this pass correctly had nothing to do — never inferred from a zero count. */
+    declinedReason?: "no_candidates" | "no_sources";
     /**
      * Per-repository code inspection outcomes. `CODE_NOT_VERIFIED` means we
      * looked and did not find it — never that no implementation exists.
@@ -102,7 +104,25 @@ export async function runVerification(
     take: 15,
   });
   if (hyps.length === 0) {
-    return { output: { evidenceCreated: 0, contradictions: 0, unsupported: 0, downgradedClaims: 0, codeInspections: [] }, summary: "No hypotheses to verify." };
+    // A correct completion, not a malfunction: ReflectionAgent legitimately
+    // writes "rejected" for every hypothesis when none has measured evidence,
+    // and "rejected" is excluded from the query above. Without a sentinel this
+    // produced zero evidence rows, the verifier failed with "No evidence rows
+    // were produced.", and three identical fingerprints opened the circuit
+    // breaker — exactly how RankingAgent and EvolutionAgent killed runs V7 and
+    // V8 before they were given the same sentinel. VerificationAgent was left
+    // without one.
+    return {
+      output: {
+        evidenceCreated: 0,
+        contradictions: 0,
+        unsupported: 0,
+        downgradedClaims: 0,
+        codeInspections: [],
+        declinedReason: "no_candidates",
+      },
+      summary: "No hypotheses to verify.",
+    };
   }
   const sources = await prisma.sourceDocument.findMany({
     where: { runId: ctx.run.id },
@@ -123,7 +143,14 @@ export async function runVerification(
 
   if (sources.length === 0) {
     return {
-      output: { evidenceCreated: 0, contradictions: 0, unsupported: 0, downgradedClaims: 0, codeInspections: [] },
+      output: {
+        evidenceCreated: 0,
+        contradictions: 0,
+        unsupported: 0,
+        downgradedClaims: 0,
+        codeInspections: [],
+        declinedReason: "no_sources",
+      },
       summary: "No sources available to verify against.",
       recommendations: [
         {

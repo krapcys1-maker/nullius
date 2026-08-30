@@ -146,7 +146,19 @@ export async function runLiteratureRetrieval(ctx: AgentInvocation): Promise<Agen
   // searched nothing. Caught by tests/relevance-gate.test.ts within minutes of
   // the filter being added; it would have looked exactly like the starvation
   // the filter was written to cure.
-  const queries = (searchable.length > 0 ? searchable : candidates.map(toShortQuery)).slice(0, MAX_QUERIES_PER_PASS);
+  // The fallback exists for one case only: a candidate rejected purely for
+  // being longer than MAX_QUERY_CHARS, which shortening genuinely fixes. It
+  // used to send EVERY rejected candidate when none survived, merely
+  // truncated — so a plan full of checklist prose was posted verbatim to
+  // PubMed, OpenAlex, Crossref and GitHub, and whatever came back was stored
+  // as citable corpus. That is the leak this filter exists to stop, arriving
+  // through the escape hatch added to fix the opposite failure.
+  //
+  // Re-checking the shortened form is the whole point: "Document screening
+  // against every forbidden design and exclude candidates relying on
+  // fine-tuning..." still matches isProcessWork() at 200 characters.
+  const rescued = searchable.length > 0 ? [] : candidates.map(toShortQuery).filter((q) => !isProcessWork(q));
+  const queries = (searchable.length > 0 ? searchable : rescued).slice(0, MAX_QUERIES_PER_PASS);
 
   const attempted: string[] = [];
   const failures: { source: string; message: string }[] = [];
