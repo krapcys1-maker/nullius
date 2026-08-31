@@ -113,7 +113,12 @@ export async function runRanking(
         // reasoning model. 4000 technically passed but at 95% usage (3801/4000,
         // 5% headroom) — too tight to trust across different hypothesis pairs.
         // 6000 passed cleanly: 3364/6000 (56%, 44% headroom).
-        maxTokens: 6000,
+        // 9000. V17 ran this agent 16 times and peaked at 5303 completion
+        // tokens — 88% of a 6000 cap, with reasoning and answer sharing the
+        // budget. Nothing failed yet, which is the point: a debate that is
+        // truncated mid-comparison does not error, it returns a shorter
+        // verdict, and nothing downstream can tell the difference.
+        maxTokens: 9000,
         temperature: 0.3,
         signal: ctx.signal,
         runId: ctx.run.id,

@@ -87,6 +87,39 @@ async function recordRetrievalPass(runId: string, providerCoverage: RetrievalPas
   });
 }
 
+/**
+ * Records a VerificationAgent pass that actually read code.
+ *
+ * Needed since coverage stopped treating "github was searched" as satisfying a
+ * CODE_VERIFIED requirement. Searching a code host returns repository
+ * metadata — REPO_CLAIM; reading the code is a separate act, and run cmtg7821u
+ * (V17) did the first, skipped the second, and was told its coverage was
+ * complete. Three NO_CANDIDATE_FOUND verdicts passed the gate on that basis.
+ *
+ * Several tests below were written under the old rule and asserted
+ * `complete: true` for exactly that situation. Their subjects — a failure
+ * superseded by a later pass, an empty-but-real search — are still valid, so
+ * they now perform the producing act rather than being deleted.
+ */
+async function recordCodeInspection(runId: string, depth = "CODE_INSPECTED") {
+  const session = await prisma.agentSession.upsert({
+    where: { id: `${runId}-session` },
+    update: {},
+    create: { id: `${runId}-session`, runId },
+  });
+  return prisma.agentTask.create({
+    data: {
+      runId,
+      sessionId: session.id,
+      agentName: "VerificationAgent",
+      title: "verify",
+      description: "fixture",
+      status: "completed",
+      output: { codeInspections: [{ repo: "owner/repo", depth, outcome: "ok" }] } as object,
+    },
+  });
+}
+
 describe("provider-list drift guards", () => {
   // The 2026-08-25 validation run exposed a second instance of the original
   // defect: "github" was added to SourceId, SOURCE_REGISTRY,
@@ -380,6 +413,10 @@ describe("[3] required provider rate-limited / errored", () => {
     await recordRetrievalPass(run.id, [
       { provider: "github", attempted: true, completed: true, failed: false, documentsFound: 4 },
     ]);
+    // The subject here is the superseded failure, not the evidence class, so
+    // the run performs the act CODE_VERIFIED requires. Without it this asserted
+    // completeness for a run that never read a line of code.
+    await recordCodeInspection(run.id);
 
     const assessment = await assessSourceCoverage(run);
     expect(assessment.complete).toBe(true);
@@ -390,7 +427,12 @@ describe("[3] required provider rate-limited / errored", () => {
 describe("[9] all required sources genuinely searched", () => {
   it("coverage is complete, which is the only state permitting a no-candidates verdict", async () => {
     const run = await makeRun({
-      requiredEvidenceClasses: ["CODE_VERIFIED", "EXTERNAL_MEASURED"],
+      // EXTERNAL_MEASURED deliberately dropped from this fixture: no path in
+      // this pipeline produces it, so a run requiring it can never reach
+      // COVERAGE_COMPLETE and this test would be asserting the impossible.
+      // That it previously passed WITH it required is the defect — the run was
+      // told it had satisfied a class the code refuses to award.
+      requiredEvidenceClasses: ["CODE_VERIFIED"],
       sourceConfig: { github: { enabled: true }, pubmed: { enabled: true }, openalex: { enabled: true }, crossref: { enabled: true } },
     });
     await recordRetrievalPass(run.id, [
@@ -399,6 +441,7 @@ describe("[9] all required sources genuinely searched", () => {
       { provider: "openalex", attempted: true, completed: true, failed: false, documentsFound: 6 },
       { provider: "crossref", attempted: true, completed: true, failed: false, documentsFound: 1 },
     ]);
+    await recordCodeInspection(run.id);
 
     const assessment = await assessSourceCoverage(run);
     expect(assessment.complete).toBe(true);
@@ -408,12 +451,20 @@ describe("[9] all required sources genuinely searched", () => {
   });
 
   it("finding zero documents is still complete coverage — searched and genuinely empty", async () => {
+    // PAPER_CLAIM, not CODE_VERIFIED. This test is about provider coverage:
+    // a search that ran and honestly returned nothing is complete. That
+    // remains true for classes whose producing act IS the search. Asserting
+    // it under CODE_VERIFIED conflated the two and is what let a run with zero
+    // documents and zero inspections report complete coverage.
     const run = await makeRun({
-      requiredEvidenceClasses: ["CODE_VERIFIED"],
-      sourceConfig: { github: { enabled: true } },
+      requiredEvidenceClasses: ["PAPER_CLAIM"],
+      sourceConfig: { pubmed: { enabled: true }, openalex: { enabled: true }, crossref: { enabled: true } },
     });
+    // Every provider PAPER_CLAIM requires, each searched, each honestly empty.
     await recordRetrievalPass(run.id, [
-      { provider: "github", attempted: true, completed: true, failed: false, documentsFound: 0 },
+      { provider: "pubmed", attempted: true, completed: true, failed: false, documentsFound: 0 },
+      { provider: "openalex", attempted: true, completed: true, failed: false, documentsFound: 0 },
+      { provider: "crossref", attempted: true, completed: true, failed: false, documentsFound: 0 },
     ]);
     const assessment = await assessSourceCoverage(run);
     expect(assessment.complete).toBe(true);

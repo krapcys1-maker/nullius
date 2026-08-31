@@ -84,10 +84,24 @@ const schema = z.object({
   HINDSIGHT_BASE_URL: z.string().url().default("http://127.0.0.1:8888"),
   HINDSIGHT_DATA_PATH: z.string().default("./data/hindsight"),
   RESEARCH_MEMORY_RECALL_LIMIT: positiveInt(20, 100),
+  // 6000, raised from 2000 on measurement rather than taste.
+  //
+  // At 2000 the block came out at exactly 8043 characters on three
+  // consecutive runs — 2000 x 4 plus the truncation marker — because it was
+  // saturated every time. Of the 18 records run cmtg7821u wrote, ONE reached
+  // the next run's context. The bank was accumulating knowledge the runs could
+  // not read back.
+  //
+  // 6000 tokens is roughly 24000 characters, against agent prompts that now
+  // carry up to 20000 tokens of their own budget, so prior memory stays a
+  // minority of the context rather than crowding out the task. This is a
+  // starting point chosen to clear the observed saturation, not a proven
+  // optimum: the next revision should come from measuring how much of a real
+  // run's block is actually consumed.
   RESEARCH_MEMORY_CONTEXT_TOKEN_BUDGET: z
     .string()
     .optional()
-    .transform((v) => (v === undefined || v.trim() === "" ? "2000" : v))
+    .transform((v) => (v === undefined || v.trim() === "" ? "6000" : v))
     .pipe(z.coerce.number().int().min(200)),
 });
 

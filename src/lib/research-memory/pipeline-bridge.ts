@@ -255,8 +255,27 @@ export function formatPriorContext(items: RecallResultItem[], tokenBudget: numbe
     (i) => !["VERIFIED_EVIDENCE", "SOURCE_CLAIM", "NEGATIVE_EVIDENCE", "FINAL_HYPOTHESIS", "REJECTED_HYPOTHESIS", "OPEN_QUESTION"].includes(i.record.memoryType),
   );
 
-  const section = (title: string, list: RecallResultItem[]) =>
-    list.length === 0 ? null : `${title}:\n` + list.map((i) => `- ${i.record.content}`).join("\n");
+  /**
+   * Sections carry their entries as separate strings, one per RECORD.
+   *
+   * They used to be pre-joined into a single block, and the trimmer below then
+   * split that block on newlines and dropped one LINE at a time. A record is
+   * not a line: `record.content` routinely contains newlines (RUN_SUMMARY is
+   * the executive summary verbatim), and the two renderers below deliberately
+   * emit two or three lines per record. So popping a line cut an executive
+   * summary mid-sentence while reporting a whole entry removed, and — worse —
+   * stripped `REOPEN IF:` off a negative and then `REJECTED BECAUSE:` off a
+   * refuted hypothesis, leaving a bare bullet under a heading that calls it
+   * refuted. That is a verbatim reintroduction of the defect fixed in 23db79d,
+   * committed by the fix that was supposed to prevent blind cutting.
+   *
+   * Keeping records whole up to the point of trimming is what makes "drop a
+   * record, count a record" true rather than merely intended.
+   */
+  type Section = { title: string; entries: string[] };
+
+  const section = (title: string, list: RecallResultItem[]): Section | null =>
+    list.length === 0 ? null : { title, entries: list.map((i) => `- ${i.record.content}`) };
 
   /**
    * Negatives render their reopen condition inline. A field that is stored and
@@ -264,16 +283,16 @@ export function formatPriorContext(items: RecallResultItem[], tokenBudget: numbe
    * the metadata, and "this failed" without "and here is what would change
    * that" is the dead end the field exists to prevent.
    */
-  const negativeSection = (title: string, list: RecallResultItem[]) =>
+  const negativeSection = (title: string, list: RecallResultItem[]): Section | null =>
     list.length === 0
       ? null
-      : `${title}:\n` +
-        list
-          .map((i) => {
+      : {
+          title,
+          entries: list.map((i) => {
             const reopen = (i.record as { reopenCondition?: string }).reopenCondition?.trim();
             return reopen ? `- ${i.record.content}\n  REOPEN IF: ${reopen}` : `- ${i.record.content}`;
-          })
-          .join("\n");
+          }),
+        };
 
   /**
    * A rejected hypothesis renders its cause AND its way back.
@@ -294,12 +313,12 @@ export function formatPriorContext(items: RecallResultItem[], tokenBudget: numbe
    * instruction to stop looking, with nothing attached that could ever
    * overturn it.
    */
-  const rejectedSection = (title: string, list: RecallResultItem[]) =>
+  const rejectedSection = (title: string, list: RecallResultItem[]): Section | null =>
     list.length === 0
       ? null
-      : `${title}:\n` +
-        list
-          .map((i) => {
+      : {
+          title,
+          entries: list.map((i) => {
             const r = i.record as { rejectionReason?: string; reopenCondition?: string };
             const reason = r.rejectionReason?.trim();
             const reopen = r.reopenCondition?.trim();
@@ -311,11 +330,10 @@ export function formatPriorContext(items: RecallResultItem[], tokenBudget: numbe
             lines.push(`  REJECTED BECAUSE: ${reason && reason.length > 0 ? reason : "(no reason recorded — treat this rejection as unverified)"}`);
             if (reopen) lines.push(`  REOPEN IF: ${reopen}`);
             return lines.join("\n");
-          })
-          .join("\n");
+          }),
+        };
 
-  const parts = [
-    PRIOR_CONTEXT_LABEL,
+  const sections = [
     section("PRIOR VERIFIED RESEARCH MEMORY", verified),
     // Its own heading, worded so the model cannot read it as verification.
     section("PRIOR SOURCE CLAIMS (a source describing itself — not verified)", sourceClaims),
@@ -324,17 +342,90 @@ export function formatPriorContext(items: RecallResultItem[], tokenBudget: numbe
     rejectedSection("PRIOR REJECTED HYPOTHESES (refuted — do not treat as findings)", rejected),
     section("OPEN QUESTIONS", openQuestions),
     other.length ? section("OTHER PRIOR CONTEXT", other) : null,
-  ].filter((p): p is string => Boolean(p));
+  ].filter((p): p is Section => Boolean(p));
 
-  // Rough char-per-token heuristic (~4 chars/token) — a soft budget the
-  // caller reports usage against, not a hard provider-side limit (matches
-  // RecallOptions.tokenBudget's documented "caller truncates" contract).
+  // Trim by dropping whole records, and say how many were dropped.
+  //
+  // This used to be `joined.slice(0, charBudget)` — a blind cut through
+  // whatever character sat at the limit. Three consecutive runs (cmtg563e7,
+  // cmtg7821u, cmtgo6p63) produced a block of exactly 8043 characters: 2000
+  // tokens x 4, plus the 43-character truncation marker. The identical size
+  // across three runs with different banks behind them was not a coincidence,
+  // it was the budget — the block was saturated every single time.
+  //
+  // What that cost is measurable. Of the 18 records run cmtg7821u wrote to
+  // memory, exactly ONE reached the next run's block. The system recorded what
+  // it learned and then failed to carry it forward, and the blind slice made
+  // that invisible: the tail simply was not there, with nothing saying so and
+  // no way to tell a short bank from a clipped one.
+  //
+  // Three things change. Whole RECORDS are dropped — never lines. Trimming
+  // takes from the LARGEST section first, so one crowded heading cannot starve
+  // the rest; the old behaviour let a long run of source claims eat the budget
+  // before hypotheses or open questions were reached at all. And the omission
+  // is stated in the text the model reads, because a block that silently holds
+  // less than the bank does is exactly the defect this file keeps producing.
+  //
+  // "Records, never lines" is load-bearing and was got wrong once already, in
+  // the first version of this very fix. It split each rendered section on "\n"
+  // and popped a line. But `record.content` contains newlines (RUN_SUMMARY is
+  // the executive summary verbatim), and the negative and rejected renderers
+  // emit two or three lines per record on purpose. So it cut summaries
+  // mid-sentence while counting a whole entry removed, and it stripped
+  // "REOPEN IF:" off a negative and then "REJECTED BECAUSE:" off a refuted
+  // hypothesis — leaving a bare bullet under a heading that calls it refuted,
+  // which is precisely the defect 23db79d was written to fix. Found by an
+  // adversarial read, not by the suite: every test still passed.
   const charBudget = tokenBudget * 4;
-  let joined = parts.join("\n\n");
-  if (joined.length > charBudget) {
-    joined = joined.slice(0, charBudget) + "\n...(truncated to fit context token budget)";
+
+  const kept = sections.map((s) => ({ title: s.title, entries: [...s.entries] }));
+  const render = () =>
+    [PRIOR_CONTEXT_LABEL, ...kept.map((s) => `${s.title}:\n${s.entries.join("\n")}`)].join("\n\n");
+  const notice = (n: number) =>
+    `\n\n(${n} further prior-memory ${n === 1 ? "entry exists" : "entries exist"} and ` +
+    `${n === 1 ? "was" : "were"} omitted to fit the context budget — this block is NOT the whole of ` +
+    `what is known.)`;
+  let omitted = 0;
+
+  // The notice counts against the budget, because it is part of the string the
+  // caller is handed. Appending it after the check is how an earlier version of
+  // this fix overshot: the trimming was correct and the returned block was
+  // still over budget by the length of its own explanation. Caught by a test
+  // asserting the returned length, not by reading the code.
+  const total = () => render().length + (omitted > 0 ? notice(omitted).length : 0);
+
+  while (total() > charBudget) {
+    let biggest = -1;
+    let biggestLen = 0;
+    for (let i = 0; i < kept.length; i++) {
+      const len = kept[i].entries.join("\n").length;
+      // A section keeps at least one record, or it becomes a heading with
+      // nothing under it — an assertion that prior work of that kind exists,
+      // with the evidence removed.
+      if (kept[i].entries.length > 1 && len > biggestLen) {
+        biggest = i;
+        biggestLen = len;
+      }
+    }
+    if (biggest < 0) break; // every section is down to one record; handled by the clamp below
+    kept[biggest].entries.pop();
+    omitted += 1;
   }
-  return joined;
+
+  const trimmed = omitted === 0 ? render() : render() + notice(omitted);
+  if (trimmed.length <= charBudget) return trimmed;
+
+  // Last resort, and only reachable when a SINGLE entry is itself larger than
+  // the whole budget — dropping whole records cannot help there, because the
+  // one remaining record is the thing that does not fit.
+  //
+  // Kept as a hard clamp rather than allowing an overrun: this string goes
+  // into a prompt with a real limit, and quietly handing back more than the
+  // caller asked for would push the overflow onto a provider that reports it
+  // as something else entirely. The marker is the original wording, because
+  // this branch really is the old behaviour — narrowed from "every time the
+  // block is full" to "only when one entry alone cannot fit".
+  return trimmed.slice(0, charBudget) + "\n...(truncated to fit context token budget)";
 }
 
 /**

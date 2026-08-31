@@ -219,17 +219,46 @@ export function deriveMechanismTerms(
   hypothesisMechanisms: string[],
   maxPhrases = 12,
 ): MechanismVocabulary {
+  // Round-robin across sources, one phrase each per lap.
+  //
+  // This used to drain each source in turn until the budget ran out, and
+  // splitIntoPhrases emits EVERY overlapping trigram and bigram of a fragment,
+  // so a single seven-word query produced nine phrases and consumed nine of
+  // the twelve slots. Run cmtg7821u (V17) is the proof: of its ten plan
+  // queries, the first two contributed all twelve phrases and the remaining
+  // eight contributed NOTHING — including all four queries for the
+  // retrieval-anchor failure mode and all four for the temporal one.
+  //
+  // Every repository in that run was therefore searched with the vocabulary of
+  // one failure mode only, and the report then returned NO_CANDIDATE_FOUND for
+  // the other two — negatives about targets whose words were never once put to
+  // a line of code. That is this project's defect in its purest form: not a
+  // search that failed, but a search that never happened, recorded as a search
+  // that found nothing.
+  //
+  // Taking one phrase per source per lap means a source can only crowd out the
+  // others once the others are exhausted. With ten queries and a budget of
+  // twelve, every query now contributes at least one.
+  const perSource = [...planQueries, ...hypothesisMechanisms].map((raw) =>
+    splitIntoPhrases(raw).filter((c) => isMechanisticPhrase(c)),
+  );
+
   const phrases: string[] = [];
   const seenPhrase = new Set<string>();
-  for (const raw of [...planQueries, ...hypothesisMechanisms]) {
-    for (const candidate of splitIntoPhrases(raw)) {
+  for (let lap = 0; phrases.length < maxPhrases; lap++) {
+    let tookAny = false;
+    for (const candidates of perSource) {
+      if (phrases.length >= maxPhrases) break;
+      const candidate = candidates[lap];
+      if (candidate === undefined) continue;
+      tookAny = true;
       const key = candidate.toLowerCase();
-      if (seenPhrase.has(key) || !isMechanisticPhrase(candidate)) continue;
+      if (seenPhrase.has(key)) continue;
       seenPhrase.add(key);
       phrases.push(candidate);
-      if (phrases.length >= maxPhrases) break;
     }
-    if (phrases.length >= maxPhrases) break;
+    // Every source is exhausted; another lap would spin forever.
+    if (!tookAny) break;
   }
 
   // Only DISTINCTIVE words become standalone search terms. A phrase may

@@ -43,13 +43,104 @@ interface GithubRepoItem {
   created_at?: string;
 }
 
+/**
+ * Words that must never reach a repository search.
+ *
+ * The first group is this system's own evidence vocabulary. Run cmtgqmr6u
+ * (V19) sent GitHub `"code-verified implementations of bitemporal memory
+ * extraction with epoch-day normalization"` and
+ * `"external benchmark results for assistant-turn role-preserving retrieval"`.
+ * "code-verified" and "external benchmark" are our internal names for evidence
+ * classes; nobody writes them in a repository description, so including them
+ * guarantees zero matches. Asking a code host to find code that has already
+ * been verified is asking it for the answer rather than the material.
+ *
+ * The second group is research prose — the connective tissue of a sentence,
+ * which a keyword index scores as noise at best.
+ */
+const NON_SEARCH_WORDS = new Set([
+  // our own evidence vocabulary
+  "code", "verified", "codeverified", "external", "externally", "measured",
+  "measurable", "benchmark", "benchmarks", "benchmarked", "evaluation",
+  "evaluations", "evaluated", "ablation", "ablations", "evidence", "claim",
+  "claims", "verification", "reproduced", "artifact", "artifacts",
+  // research prose
+  "existing", "implementation", "implementations", "implementing", "system",
+  "systems", "approach", "approaches", "method", "methods", "technique",
+  "techniques", "results", "outcome", "outcomes", "compared", "comparison",
+  "repository", "repositories", "repo", "repos", "library", "libraries",
+  "project", "projects", "source", "sourcecode", "framework", "tool", "tools",
+  "showing", "shows", "that", "which", "with", "without", "from", "into",
+  "over", "under", "across", "between", "through", "using", "used", "based",
+  "handles", "handling", "crossing", "and", "the", "for", "are", "was", "were",
+  "can", "does", "how", "why", "what", "when", "any", "all", "its", "their",
+]);
+
+/**
+ * Turns a natural-language research query into something a repository index
+ * can actually match.
+ *
+ * GitHub's search matches repository names, descriptions and topics. It does
+ * not do semantic search over prose, so a twelve-word sentence returns
+ * nothing — and that nothing is then read as "no such code exists". Of the
+ * twenty github queries run cmtgqmr6u issued, nineteen returned zero results
+ * and the only one that returned anything was the shortest:
+ * `"existing LLM agent memory systems code"`. The run required CODE_VERIFIED
+ * evidence, ended with ONE repository out of sixteen sources, and reported no
+ * candidate found for all three targets.
+ *
+ * Keeps the distinctive terms in their original order and caps the count:
+ * GitHub ANDs the terms, so every extra word is another chance to match
+ * nothing. Short queries under-constrain, which is the right direction here —
+ * the inspection stage is what filters, and it cannot filter what was never
+ * retrieved.
+ */
+export function toRepoSearchQuery(prose: string, maxTerms = 3): string {
+  // THREE terms, measured against the live API rather than chosen.
+  //
+  //   "entity-community graph anchor selection"  (4) -> 0 results
+  //   "graph anchor selection"                   (3) -> 2 results
+  //   "graph anchor"                             (2) -> 5 results
+  //   "bitemporal knowledge graph"               (3) -> 5 results
+  //   "reciprocal rank fusion"                   (3) -> 5 results
+  //
+  // GitHub ANDs the terms, so each additional one multiplies the chance of
+  // matching no description at all. A first attempt at this fix capped at five
+  // and changed nothing: all six of the failed run's queries still returned
+  // zero. The cap was the whole point and it was set by guesswork.
+  //
+  // Hyphens are split, not preserved. "code-verified" survived the filter as a
+  // single token because the split was on whitespace only, so the very jargon
+  // this function exists to remove went straight through into the query.
+  const words = prose
+    .toLowerCase()
+    .replace(/[^a-z0-9+#.\s-]/g, " ")
+    .split(/[\s-]+/)
+    .filter(Boolean);
+
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  for (const w of words) {
+    const bare = w.replace(/^[-.]+|[-.]+$/g, "");
+    if (bare.length < 3 || NON_SEARCH_WORDS.has(bare) || seen.has(bare)) continue;
+    seen.add(bare);
+    kept.push(bare);
+    if (kept.length >= maxTerms) break;
+  }
+
+  // Every word was filtered out. Returning "" would search for everything, so
+  // fall back to the original: a bad query that finds nothing is better than
+  // an empty one that finds anything.
+  return kept.length === 0 ? prose.trim() : kept.join(" ");
+}
+
 export async function githubSearch(input: SourceSearchInput): Promise<SourceSearchResult> {
   const limit = Math.min(input.limit ?? 20, 30);
   const failures: SourceSearchResult["failures"] = [];
   const documents: NormalizedDocument[] = [];
 
   const params = new URLSearchParams();
-  params.set("q", input.query);
+  params.set("q", toRepoSearchQuery(input.query));
   params.set("per_page", String(limit));
   // No `sort`/`order`: omitting them is how GitHub's best-match relevance
   // ranking is requested, and relevance is what this search is for.

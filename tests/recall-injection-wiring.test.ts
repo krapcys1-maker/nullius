@@ -84,8 +84,18 @@ describe("ensureRunMemoryContext records injection, not retrieval", () => {
     // The whole point: fewer than were recalled, and specifically not the tail.
     expect(injectedIds.length).toBeLessThan(items.length);
     expect(injectedIds).not.toContain("r3");
-    // The stored contextText really is truncated, so this is not a vacuous check.
-    expect(createMock.mock.calls[0][0].data.contextText).toContain("truncated to fit context token budget");
+    // The stored contextText really is shortened, so this is not a vacuous check.
+    //
+    // Either marker satisfies it. The block used to be cut with a blind
+    // slice() and always said "truncated to fit context token budget"; it now
+    // drops whole records first and says how many were omitted, keeping the
+    // old wording only for the hard clamp that fires when a single record is
+    // itself larger than the entire budget. What this assertion is for is
+    // unchanged — proving the block really was shortened, so the
+    // injected-ids check above cannot pass over an untouched block.
+    expect(createMock.mock.calls[0][0].data.contextText).toMatch(
+      /truncated to fit context token budget|omitted to fit the context budget/,
+    );
   });
 
   it("reports every record when the whole set fits", async () => {

@@ -94,3 +94,75 @@ describe("rejected hypotheses in the prior-context block", () => {
     expect(block).not.toContain("PRIOR REJECTED HYPOTHESES");
   });
 });
+
+/**
+ * Trimming to the context budget must drop whole RECORDS, never lines.
+ *
+ * The first version of the budget trimmer split each rendered section on "\n"
+ * and popped a line. Records are not lines: `record.content` contains newlines
+ * (RUN_SUMMARY is an executive summary verbatim), and the negative and
+ * rejected renderers emit two or three lines per record deliberately. So the
+ * trimmer stripped "REOPEN IF:" off a negative, then "REJECTED BECAUSE:" off a
+ * refuted hypothesis, leaving a bare bullet under a heading that calls it
+ * refuted — a verbatim reintroduction of the defect the tests above exist to
+ * prevent, committed by the fix meant to stop blind cutting.
+ *
+ * Every test in this file passed against that version. It was found by reading
+ * the code adversarially, which is why these assertions are about what
+ * SURVIVES a squeeze rather than about what a roomy budget renders.
+ */
+describe("trimming to the context budget", () => {
+  const REASON2 = "Measured on the held-out set and did not reproduce.";
+  const REOPEN2 = "Reopen if a second implementation reproduces the reported gain.";
+
+  function crowded() {
+    // Enough source claims to force trimming, plus one rejected hypothesis
+    // whose furniture must survive intact.
+    const items = [];
+    for (let i = 0; i < 40; i++) {
+      items.push(item("SOURCE_CLAIM", `source claim number ${i} ${"padding ".repeat(20)}`));
+    }
+    items.push(
+      item("REJECTED_HYPOTHESIS", "bitemporal versioning alone resolves contradiction", {
+        rejectionReason: REASON2,
+        reopenCondition: REOPEN2,
+      }),
+    );
+    return items;
+  }
+
+  // Asserted unconditionally, not behind `if (block.includes(...))`.
+  // A conditional assertion here would pass vacuously the moment the record
+  // it guards got trimmed away — the exact vacuous-pass defect this suite
+  // exists to catch, in the test written to catch it. The record is
+  // guaranteed present: trimming only takes from sections holding more than
+  // one record, and the rejected section holds exactly one.
+  it("never leaves a refuted hypothesis without its reason", () => {
+    const block = formatPriorContext(crowded(), 400);
+    expect(block).toContain("bitemporal versioning alone resolves contradiction");
+    expect(block).toContain("REJECTED BECAUSE");
+    expect(block).toContain(REASON2);
+  });
+
+  it("never leaves a refuted hypothesis without its reopen condition", () => {
+    const block = formatPriorContext(crowded(), 400);
+    expect(block).toContain("bitemporal versioning alone resolves contradiction");
+    expect(block).toContain("REOPEN IF");
+    expect(block).toContain(REOPEN2);
+  });
+
+  it("states that entries were omitted rather than dropping them silently", () => {
+    const block = formatPriorContext(crowded(), 400);
+    expect(block).toMatch(/omitted to fit the context budget|truncated to fit/);
+  });
+
+  it("keeps a record whose own content spans several lines intact", () => {
+    // RUN_SUMMARY is stored as the executive summary verbatim and routinely
+    // contains newlines. Line-based trimming cut such a record mid-sentence
+    // while reporting a whole entry removed.
+    const multi = "first line of the summary\nsecond line\nthird line ends here";
+    const items = [item("RUN_SUMMARY", multi), item("SOURCE_CLAIM", "a claim")];
+    const block = formatPriorContext(items, 4000);
+    expect(block).toContain(multi);
+  });
+});

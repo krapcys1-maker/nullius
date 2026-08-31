@@ -88,7 +88,16 @@ describe("githubSearch", () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     const parsed = new URL(url);
     expect(parsed.origin + parsed.pathname).toBe("https://api.github.com/search/repositories");
-    expect(parsed.searchParams.get("q")).toBe("multi-anchor retrieval agent memory");
+    // The query reaches GitHub REWRITTEN, not verbatim.
+    //
+    // Run cmtgqmr6u sent this API English sentences and nineteen of its twenty
+    // repository searches returned zero results. GitHub matches names,
+    // descriptions and topics and ANDs the terms, so prose cannot match and
+    // its emptiness was read as "no such code exists". toRepoSearchQuery
+    // splits hyphens, drops our own evidence vocabulary, and caps at three
+    // terms — a cap measured against the live API, where four terms returned
+    // 0 and three returned 2.
+    expect(parsed.searchParams.get("q")).toBe("multi anchor retrieval");
     expect(parsed.searchParams.get("per_page")).toBe("7");
     const headers = init.headers as Record<string, string>;
     expect(headers["X-GitHub-Api-Version"]).toBe("2022-11-28");
@@ -119,7 +128,9 @@ describe("githubSearch", () => {
     const parsed = new URL(url);
     expect(parsed.searchParams.get("sort")).toBeNull();
     expect(parsed.searchParams.get("order")).toBeNull();
-    expect(parsed.searchParams.get("q")).toBe("personalized conversational agent memory");
+    // Rewritten to three terms, same reason as above. The subject of this
+    // test is the absence of sort/order, which is unaffected.
+    expect(parsed.searchParams.get("q")).toBe("personalized conversational agent");
   });
 
   it("sends an Authorization header when GITHUB_TOKEN is configured, omits it otherwise", async () => {

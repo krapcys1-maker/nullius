@@ -22,7 +22,7 @@
  */
 import "dotenv/config";
 import { prisma } from "@/lib/db/prisma";
-import { env, hasActiveProviderKey } from "@/lib/utils/env";
+import { env, hasActiveProviderKey, isMemoryEnabled } from "@/lib/utils/env";
 
 type Level = "PASS" | "FAIL" | "WARN";
 const results: { level: Level; name: string; detail: string }[] = [];
@@ -38,6 +38,58 @@ async function checkDatabase() {
   } catch (err) {
     record("FAIL", "database", `unreachable: ${String(err).slice(0, 120)}`);
   }
+}
+
+/**
+ * Redis and Hindsight, checked because this gate once reported 8/8 while
+ * neither was reachable.
+ *
+ * It queried Postgres and inferred the rest. Minutes later Docker Desktop
+ * stopped, and the gate would still have said "prerequisites hold" — a run
+ * created in Postgres with no queue to carry it just sits there, and the
+ * failure looks like a stalled pipeline rather than a stopped container.
+ *
+ * A gate that passes because it did not look is the defect this whole file
+ * exists to catch, committed by the file itself. Both are hard requirements
+ * with memory on: no Redis means the job is never claimed, no Hindsight means
+ * recall and retain cannot run.
+ */
+async function checkTcp(name: string, host: string, port: number, why: string) {
+  const net = await import("node:net");
+  const ok = await new Promise<boolean>((resolve) => {
+    const sock = new net.Socket();
+    const done = (v: boolean) => {
+      sock.destroy();
+      resolve(v);
+    };
+    sock.setTimeout(4000);
+    sock.once("connect", () => done(true));
+    sock.once("timeout", () => done(false));
+    sock.once("error", () => done(false));
+    sock.connect(port, host);
+  });
+  record(ok ? "PASS" : "FAIL", name, ok ? `${host}:${port} reachable` : `${host}:${port} REFUSED — ${why}`);
+}
+
+async function checkQueueAndMemory() {
+  // REDIS_URL is optional in the schema, and an absent one is not a passing
+  // state: the queue is where the job lives. Say so rather than crashing on
+  // `new URL(undefined)`, which would surface as a broken gate rather than as
+  // a missing prerequisite.
+  const redisUrl = env().REDIS_URL;
+  if (!redisUrl) {
+    record("FAIL", "redis", "REDIS_URL is not set — the job would be created and never claimed");
+  } else {
+    const redis = new URL(redisUrl);
+    await checkTcp("redis", redis.hostname, Number(redis.port || 6379), "the job would be created and never claimed");
+  }
+
+  if (!isMemoryEnabled()) {
+    record("WARN", "hindsight", "research memory is DISABLED — every run starts from zero");
+    return;
+  }
+  const hs = new URL(env().HINDSIGHT_BASE_URL);
+  await checkTcp("hindsight", hs.hostname, Number(hs.port || 80), "memory is enabled but recall and retain cannot run");
 }
 
 async function checkMigrations() {
@@ -125,6 +177,7 @@ async function main() {
   const projectId = process.argv[3];
 
   await checkDatabase();
+  await checkQueueAndMemory();
   await checkMigrations();
   checkProviderKey();
   await checkGithubToken();

@@ -368,7 +368,71 @@ export async function getProviderCoverage(
 export type CoverageVerdict =
   | "COVERAGE_COMPLETE"
   | "INCOMPLETE_SOURCE_COVERAGE"
-  | "RETRIEVAL_FAILED";
+  | "RETRIEVAL_FAILED"
+  /**
+   * A required evidence class has no path in this pipeline that could produce
+   * it. Distinct from INCOMPLETE_SOURCE_COVERAGE, which means "the search that
+   * could have produced it did not happen": this means no such search exists.
+   */
+  | "UNOBTAINABLE_EVIDENCE_CLASS"
+  /**
+   * Every required provider was searched, but the act that actually produces
+   * the required class never occurred — searching a code host is not reading
+   * code.
+   */
+  | "REQUIRED_CLASS_NOT_OBTAINED";
+
+/**
+ * Classes this pipeline can actually produce, and what has to happen for each.
+ *
+ * `EVIDENCE_CLASS_PROVIDERS` answers "where would you look", and coverage used
+ * that alone: requiring CODE_VERIFIED obliged searching github, and github
+ * having been searched discharged the obligation. But github search yields
+ * repository metadata — REPO_CLAIM and nothing more, as github.ts says in its
+ * own header. So the obligation created by requiring the strongest class was
+ * satisfied by an act that cannot produce it.
+ *
+ * Run cmtg7821u (V17) is the demonstration. It required CODE_VERIFIED and
+ * EXTERNAL_MEASURED, was told `COVERAGE_COMPLETE` and "all required sources
+ * were searched", and on that basis `gateTargetFindings` passed three
+ * NO_CANDIDATE_FOUND verdicts through untouched — conclusions about the world,
+ * resting on a check that had confirmed only that some HTTP requests
+ * succeeded.
+ *
+ *  - PAPER_CLAIM / REPO_CLAIM: a completed provider search is the producing
+ *    act. Coverage by provider is the right question for these.
+ *  - CODE_VERIFIED: requires an inspection that actually read code, i.e. a
+ *    recorded depth of CODE_INSPECTED or deeper. Searching github is not it.
+ *  - EXTERNAL_MEASURED: NOT PRODUCIBLE. maxEvidenceClassForSource deliberately
+ *    demotes it to CODE_VERIFIED at claim level, because a benchmark existing
+ *    in a repository is not a measurement tied to a claim.
+ *  - REPO_ARTIFACT_VERIFIED: NOT PRODUCIBLE. Its only route is the artifact
+ *    depth LOCALLY_REPRODUCED, which no code path assigns.
+ *  - INFERENCE / HYPOTHESIS: reasoning outputs, no retrieval obligation.
+ */
+export const CLASS_PRODUCING_ACT: Record<EvidenceClass, "provider_search" | "code_inspection" | "none"> = {
+  REPO_ARTIFACT_VERIFIED: "none",
+  CODE_VERIFIED: "code_inspection",
+  EXTERNAL_MEASURED: "none",
+  REPO_CLAIM: "provider_search",
+  PAPER_CLAIM: "provider_search",
+  INFERENCE: "none",
+  HYPOTHESIS: "none",
+};
+
+/**
+ * Classes a run may legitimately require. INFERENCE and HYPOTHESIS are absent
+ * from the obligation set by design (they imply no retrieval), so requiring
+ * them is not an error — but requiring a class whose producing act is "none"
+ * AND which sits above REPO_CLAIM on the ladder is asking for something this
+ * pipeline cannot deliver, and must be said out loud rather than reported as
+ * satisfied.
+ */
+export function unobtainableRequiredClasses(required: EvidenceClass[]): EvidenceClass[] {
+  return required.filter(
+    (c) => CLASS_PRODUCING_ACT[c] === "none" && classRank(c) < classRank("REPO_CLAIM"),
+  );
+}
 
 export interface CoverageAssessment {
   verdict: CoverageVerdict;
@@ -414,17 +478,117 @@ export async function assessSourceCoverage(run: {
   const missingProviders = scoredEntries.filter((c) => !c.completed && !c.failed).map((c) => c.provider);
   const failedProviders = scoredEntries.filter((c) => c.failed).map((c) => c.provider);
 
+  // Requiring a class the pipeline cannot produce is its own failure, and it
+  // outranks every provider question below: no amount of searching satisfies
+  // it. V17 required EXTERNAL_MEASURED, which maxEvidenceClassForSource
+  // deliberately never awards, and was told its coverage was complete.
+  const unobtainable = unobtainableRequiredClasses(requiredClasses);
+
+  // CODE_VERIFIED is obtained by READING CODE, not by searching a code host.
+  //
+  // Counted from the same rows claim-ledger.ts reads, queried directly rather
+  // than imported, because claim-ledger imports this module and a cycle here
+  // would be worse than one small duplicated query.
+  const needsInspection = requiredClasses.some((c) => CLASS_PRODUCING_ACT[c] === "code_inspection");
+  let inspectionsAtDepth = 0;
+  let inspectionsTotal = 0;
+  let partialInspections = 0;
+  if (needsInspection) {
+    const tasks = await prisma.agentTask.findMany({
+      where: { runId: run.id, agentName: "VerificationAgent" },
+      select: { output: true },
+    });
+    const MIN = ARTIFACT_DEPTHS.indexOf("CODE_INSPECTED");
+    for (const t of tasks) {
+      const inspections = (t.output as { codeInspections?: unknown } | null)?.codeInspections;
+      if (!Array.isArray(inspections)) continue;
+      for (const i of inspections) {
+        const rec = i as { depth?: unknown; negativeIsPartial?: unknown };
+        inspectionsTotal += 1;
+        if (rec.negativeIsPartial === true) partialInspections += 1;
+        if (typeof rec.depth === "string" && ARTIFACT_DEPTHS.indexOf(rec.depth as ArtifactDepth) >= MIN) {
+          inspectionsAtDepth += 1;
+        }
+      }
+    }
+  }
+  const classNotObtained = needsInspection && inspectionsAtDepth === 0;
+
   // An empty scored set means the run enabled no providers at all — which is
   // never a searched corpus, and must not read as one.
   const complete =
-    scoredEntries.length > 0 && missingProviders.length === 0 && failedProviders.length === 0;
+    scoredEntries.length > 0 &&
+    missingProviders.length === 0 &&
+    failedProviders.length === 0 &&
+    unobtainable.length === 0 &&
+    !classNotObtained;
+  // Ordered by which fact a reader most needs. "You asked for something this
+  // system cannot produce" outranks "a provider failed", because no retry
+  // changes it.
+  // Ordered by which fact is most actionable for whoever reads it.
+  //
+  // UNOBTAINABLE first: no retry, no extra provider and no deeper search
+  // changes it, so every other diagnosis below would send the reader chasing
+  // something that cannot help.
+  //
+  // REQUIRED_CLASS_NOT_OBTAINED LAST, deliberately. It is the residual case —
+  // every provider searched cleanly and the producing act still did not
+  // happen. When a provider is also missing or failed, that is the nearer
+  // cause and the one worth naming: "github was never searched" is better
+  // guidance than "no code was read", because the second follows from the
+  // first. V17 is the residual case exactly: four providers complete, zero
+  // repositories read.
   const verdict: CoverageVerdict = complete
     ? "COVERAGE_COMPLETE"
-    : failedProviders.length > 0 && missingProviders.length === 0
-      ? "RETRIEVAL_FAILED"
-      : "INCOMPLETE_SOURCE_COVERAGE";
+    : unobtainable.length > 0
+      ? "UNOBTAINABLE_EVIDENCE_CLASS"
+      : missingProviders.length > 0
+        ? "INCOMPLETE_SOURCE_COVERAGE"
+        : failedProviders.length > 0
+          ? "RETRIEVAL_FAILED"
+          : classNotObtained
+            ? "REQUIRED_CLASS_NOT_OBTAINED"
+            : "INCOMPLETE_SOURCE_COVERAGE";
 
   const parts: string[] = [];
+  if (unobtainable.length > 0) {
+    parts.push(
+      `evidence class(es) ${unobtainable.join(", ")} were required, and this pipeline has no path that ` +
+        `produces them: EXTERNAL_MEASURED is deliberately withheld at claim level, and ` +
+        `REPO_ARTIFACT_VERIFIED needs the artifact depth LOCALLY_REPRODUCED, which no code path assigns. ` +
+        `A negative result reported against this bar says nothing about the world`,
+    );
+  }
+  if (classNotObtained) {
+    parts.push(
+      `CODE_VERIFIED was required and no repository was inspected to depth CODE_INSPECTED or deeper. ` +
+        `Searching a code host yields repository metadata (REPO_CLAIM); reading its code is a separate act ` +
+        `and it did not happen`,
+    );
+  }
+  // Stated, deliberately NOT gated on.
+  //
+  // A partial inspection is one that gave up somewhere: GitHub truncated the
+  // file tree, a file was skipped for exceeding the size cap, a read failed,
+  // or the file budget stopped it before the end. Run cmtg7821u opened 12 of
+  // 48 files in its best candidate and skipped that repository's 336 KB store
+  // implementation, and the durable record showed none of it.
+  //
+  // Not gated because partiality is the NORM, not the exception — a twelve-file
+  // budget against repositories of forty-odd source files means almost every
+  // inspection is partial, and failing coverage on it would leave every run
+  // permanently INCOMPLETE, which is the same defect pointing the other way.
+  // What was actually missing is that nobody could see it. So it is reported,
+  // in the summary a human and MetaReview both read, and the per-inspection
+  // flag is on the record for anything that wants to weigh a negative by how
+  // thoroughly it was earned.
+  if (partialInspections > 0) {
+    parts.push(
+      `${partialInspections} of ${inspectionsTotal} code inspection(s) stopped short of an exhaustive read ` +
+        `(truncated file tree, size-capped file, failed read, or file budget). A negative from a partial ` +
+        `search is weaker evidence of absence than one from a complete search`,
+    );
+  }
   if (missingProviders.length > 0) {
     parts.push(
       `required provider(s) never searched: ${missingProviders.join(", ")} (needed for evidence class(es): ${requiredClasses.join(", ")})`,

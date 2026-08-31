@@ -68,12 +68,24 @@ export class DeepSeekProvider implements ModelProvider {
       // reasoning_content field before the visible content (see
       // DEEPSEEK_MIGRATION.md §10) — 16 tokens can be entirely consumed by
       // reasoning, leaving an empty visible reply. 64 leaves headroom for both.
-      const res = await this.client.chat.completions.create({
+      // Streamed for the same reason invoke() is, and for one more: a health
+      // check that exercises a different transport from the calls it vouches
+      // for is not a health check. Buffered, this probe would have passed
+      // happily throughout V16 while eleven real calls were being torn down
+      // at sixty seconds — reporting the provider healthy on the strength of
+      // a code path production no longer uses.
+      const stream = await this.client.chat.completions.create({
         model: this.model,
         max_tokens: 64,
         messages: [{ role: "user", content: "Reply with 'ok'." }],
+        stream: true,
       });
-      const text = textFromChoice(res);
+      const parts: string[] = [];
+      for await (const chunk of stream) {
+        const delta = chunk.choices?.[0]?.delta?.content;
+        if (delta) parts.push(delta);
+      }
+      const text = parts.join("").trim();
       return {
         ok: text.toLowerCase().includes("ok"),
         message: text.slice(0, 60),
@@ -126,21 +138,97 @@ export class DeepSeekProvider implements ModelProvider {
     messages.push({ role: "user", content: opts.userPrompt });
 
     try {
-      const res = await this.client.chat.completions.create(
+      // Streamed, not buffered — because a buffered call dies at 60 seconds.
+      //
+      // Run cmtg563e7 (V16, 2026-08-30) made 28 model calls. Seventeen
+      // succeeded, spanning 23.7s to 117.1s. Eleven failed, and every single
+      // one of them failed between 60.4s and 60.7s — zero variance, across
+      // five different agents. One "failure" at 120.7s is the SDK's own retry
+      // of a 60s failure.
+      //
+      // A total-duration limit is ruled out by the 117.1s success. What fits
+      // is an idle timeout of about sixty seconds somewhere between this
+      // process and DeepSeek: with `stream: false` the socket carries no bytes
+      // at all while the model reasons, and deepseek-v4-pro reasons before it
+      // answers. Cross that minute of silence and the connection is torn down
+      // with undici's `TypeError: terminated`, which reaches the harness as a
+      // *transient* failure — so the agent retries, reasons for over a minute
+      // again, and dies again. Four in a row opened the circuit breaker on
+      // VerificationAgent, which is the agent that inspects code, so the run
+      // reached its report with zero repositories opened and no claim above
+      // REPO_CLAIM.
+      //
+      // Streaming fixes the cause rather than the symptom: chunks arrive as
+      // they are produced, the idle timer keeps resetting, and a long answer
+      // is no longer distinguishable from a hung one by any intermediary.
+      // Lowering max_tokens would NOT have worked — the silence is reasoning
+      // time, which scales with prompt difficulty, not with output length.
+      // That was this author's first hypothesis and the latency data refuted
+      // it: a call returning 8592 completion tokens succeeded at 117.1s.
+      const stream = await this.client.chat.completions.create(
         {
           model: this.model,
           max_tokens: opts.maxTokens ?? 2048,
           temperature: opts.temperature ?? 0.4,
           stop: opts.stopSequences,
           messages,
+          stream: true,
+          // Without this the final chunk carries no usage block, both token
+          // counts stay undefined, and the cost is recorded as NULL. V16 has
+          // 11 of 28 calls with no cost for exactly that reason, and the
+          // budget cap was therefore enforced against an incomplete sum.
+          stream_options: { include_usage: true },
           ...(extra?.jsonMode ? { response_format: { type: "json_object" as const } } : {}),
         },
         opts.signal ? { signal: opts.signal } : undefined,
       );
-      text = textFromChoice(res);
-      promptTokens = res.usage?.prompt_tokens;
-      completionTokens = res.usage?.completion_tokens;
-      stopReason = res.choices?.[0]?.finish_reason ?? undefined;
+
+      const parts: string[] = [];
+      let reasoningChars = 0;
+      for await (const chunk of stream) {
+        const choice = chunk.choices?.[0];
+        const delta = choice?.delta?.content;
+        if (delta) parts.push(delta);
+        // deepseek-v4-pro emits its chain of thought on a separate
+        // `reasoning_content` delta, and that text is billed out of the SAME
+        // max_tokens budget as the answer. Measured, not assumed: not part of
+        // the OpenAI types, so it is read defensively.
+        const reasoning = (choice?.delta as { reasoning_content?: unknown } | undefined)?.reasoning_content;
+        if (typeof reasoning === "string") reasoningChars += reasoning.length;
+        // finish_reason arrives on the last content chunk; usage arrives on a
+        // final chunk that has no choices at all. Read both wherever they land
+        // rather than assuming one shape.
+        if (choice?.finish_reason) stopReason = choice.finish_reason;
+        if (chunk.usage) {
+          promptTokens = chunk.usage.prompt_tokens;
+          completionTokens = chunk.usage.completion_tokens;
+        }
+      }
+      text = parts.join("").trim();
+
+      // An empty answer that cost a full budget is a failure, and it must not
+      // be returned as a successful call with an empty string.
+      //
+      // Observed live on 2026-08-30 immediately after the streaming fix: a
+      // hard prompt at max_tokens 8000 returned finish_reason "length",
+      // completion_tokens 8000, and ZERO characters of visible content. The
+      // whole budget went to reasoning_content. The connection was healthy —
+      // 151.9s, no termination — so every signal this provider previously
+      // reported said success.
+      //
+      // Downstream that empty string reaches generateJSON, fails to parse, and
+      // surfaces as a schema error that sends whoever reads it looking for a
+      // bad prompt. The truth is arithmetic: the budget was too small for this
+      // model to think AND answer. Throwing with that sentence attached is the
+      // difference between a fixable report and a mystery.
+      if (text.length === 0 && stopReason === "length") {
+        throw new Error(
+          `deepseek returned no visible content: the entire max_tokens budget ` +
+            `(${opts.maxTokens ?? 2048}) was consumed by internal reasoning ` +
+            `(${reasoningChars} chars of reasoning_content, ${completionTokens ?? "?"} completion tokens billed). ` +
+            `Raise maxTokens for this call or simplify the prompt; the connection was healthy.`,
+        );
+      }
     } catch (err) {
       status = isAbortError(err) ? "aborted" : "error";
       error = err instanceof Error ? err.message : String(err);
@@ -231,6 +319,7 @@ export function deepseekRateFor(model: string): ModelRate {
   return best?.rate ?? UNKNOWN_MODEL_RATE;
 }
 
-function textFromChoice(res: OpenAI.Chat.ChatCompletion): string {
-  return (res.choices?.[0]?.message?.content ?? "").trim();
-}
+// textFromChoice() was removed with the buffered code path. It read
+// `choices[0].message.content`, a shape no call in this file receives any
+// more, and leaving it would have offered the next reader a ready-made way to
+// reintroduce the sixty-second failure.

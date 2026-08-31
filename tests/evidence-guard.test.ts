@@ -241,6 +241,21 @@ describe("code inspection: the only path from REPO_CLAIM to CODE_VERIFIED", () =
     depth: "CODE_INSPECTED" as const,
     searchedTerms: ["personalized pagerank"],
     verdictReason: 'matched mechanism phrase "personalized pagerank" at src/rrf_fusion.py:22 in `run_ppr`',
+    // The caveat fields, which this mock omitted while every real
+    // CodeInspectionResult carries them as required properties.
+    //
+    // They are what distinguishes a partial search from an exhaustive one —
+    // a truncated file tree, a size-capped file, a failed read — and they
+    // used to be computed and then dropped at the persistence boundary, so a
+    // repository whose 336 KB implementation file was never opened stored a
+    // verdict identical to one produced by reading everything. Persisting
+    // them is the fix; a mock that leaves them out is a mock asserting a
+    // shape production never produces, which is how their absence stayed
+    // invisible in the first place.
+    treeTruncated: false,
+    readFailures: [],
+    matchesTruncatedIn: [],
+    oversizeSkipped: [],
   });
 
   it("inspects the run's github sources and records the result in the task output", async () => {
@@ -320,6 +335,77 @@ describe("code inspection: the only path from REPO_CLAIM to CODE_VERIFIED", () =
     expect(result.output.codeInspections).toHaveLength(1);
     expect(result.output.codeInspections[0].outcome).toBe("INSPECTION_FAILED");
     expect(result.output.codeInspections[0].failureReason).toContain("401");
+  });
+
+  it("records what made a search partial, so a give-up is not stored as a genuine negative", async () => {
+    // inspectRepository computes six caveats — a truncated file tree, a
+    // size-capped file, a failed read, a per-file match cap, and the ratio of
+    // files opened to files enumerated — each added to fix a specific way a
+    // search can quietly stop short. All six were dropped at the persistence
+    // boundary, surviving only inside the prose of an AgentEvent message that
+    // nothing parses.
+    //
+    // Run cmtg7821u opened 12 of 48 source files in its best candidate and
+    // skipped that repository's 336 KB store implementation for exceeding the
+    // size cap. Its durable record showed neither, so that negative was stored
+    // identically to one produced by reading everything — and a target-level
+    // NO_CANDIDATE_FOUND was built on it.
+    modelClaims([]);
+    githubSources.push({
+      id: "src-repo",
+      title: "owner/repo",
+      abstract: "personalized pagerank retrieval",
+      sourceType: "github",
+      url: "https://github.com/owner/repo",
+    });
+    inspectRepositoryMock.mockResolvedValue({
+      ...inspectionOf("owner/repo"),
+      outcome: "CODE_NOT_VERIFIED",
+      depth: "README_READ",
+      matches: [],
+      filesEnumerated: 48,
+      filesExamined: ["src/a.rs", "src/b.rs"],
+      treeTruncated: true,
+      readFailures: ["src/c.rs: HTTP 403"],
+      oversizeSkipped: ["src/db.rs (336 KB > 195 KB cap)"],
+    });
+
+    const result = await run(CODE_RUN_CONSTRAINTS);
+    const stored = result.output.codeInspections[0];
+
+    expect(stored.filesExamined).toBe(2);
+    expect(stored.filesEnumerated).toBe(48);
+    expect(stored.treeTruncated).toBe(true);
+    expect(stored.readFailures).toContain("src/c.rs: HTTP 403");
+    expect(stored.oversizeSkipped[0]).toContain("336 KB");
+    // The single flag downstream can gate on without re-deriving the rule.
+    expect(stored.negativeIsPartial).toBe(true);
+  });
+
+  it("does not call an exhaustive search partial", async () => {
+    // The over-correction guard. If everything enumerated was opened and no
+    // caveat fired, the negative is as strong as this pipeline can make it,
+    // and marking it partial would devalue the one result that is not.
+    modelClaims([]);
+    githubSources.push({
+      id: "src-repo",
+      title: "owner/repo",
+      abstract: "personalized pagerank retrieval",
+      sourceType: "github",
+      url: "https://github.com/owner/repo",
+    });
+    inspectRepositoryMock.mockResolvedValue({
+      ...inspectionOf("owner/repo"),
+      outcome: "CODE_NOT_VERIFIED",
+      depth: "README_READ",
+      matches: [],
+      filesEnumerated: 2,
+      filesExamined: ["src/a.rs", "src/b.rs"],
+    });
+
+    const result = await run(CODE_RUN_CONSTRAINTS);
+
+    expect(result.output.codeInspections[0].negativeIsPartial).toBe(false);
   });
 
   it("does not inspect anything when the run never asked for code-grade evidence", async () => {

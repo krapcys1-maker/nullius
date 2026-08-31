@@ -95,7 +95,15 @@ describe("numeric settings: an empty value is absent, not zero", () => {
     process.env.RESEARCH_MEMORY_CONTEXT_TOKEN_BUDGET = "";
     const { env } = await freshEnv();
     expect(env().RESEARCH_MEMORY_RECALL_LIMIT).toBe(20);
-    expect(env().RESEARCH_MEMORY_CONTEXT_TOKEN_BUDGET).toBe(2000);
+    // 6000 since 2026-08-31, raised from 2000 on measurement. At 2000 the
+    // prior-context block came out at exactly 8043 characters on three
+    // consecutive runs — the budget times four, plus the truncation marker —
+    // because it was saturated every time. Of the 18 records run cmtg7821u
+    // wrote to memory, ONE reached the following run's block. The point of
+    // this assertion is unchanged: an empty value must fall back to the
+    // default rather than to 0, which would disable memory injection entirely
+    // while looking like configuration.
+    expect(env().RESEARCH_MEMORY_CONTEXT_TOKEN_BUDGET).toBe(6000);
   });
 
   it("still honours a real value", async () => {

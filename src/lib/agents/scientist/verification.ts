@@ -93,8 +93,27 @@ export async function runVerification(
       repo: string;
       outcome: string;
       depth: string;
+      verdictReason?: string;
+      searchedTerms?: string[];
       matches: { file: string; line: number; symbol: string | null }[];
       failureReason?: string;
+      /**
+       * What made this search partial rather than exhaustive.
+       *
+       * Declared here because the type previously described less than the code
+       * actually stored — `verdictReason` and `searchedTerms` were written and
+       * absent from the signature, and the caveats were neither. A return type
+       * that understates its own payload is how a consumer ends up unable to
+       * see a field that was there all along.
+       */
+      filesExamined: number;
+      filesEnumerated: number;
+      treeTruncated: boolean;
+      readFailures: string[];
+      matchesTruncatedIn: string[];
+      oversizeSkipped: string[];
+      /** True when any of the above fired: this negative is not exhaustive. */
+      negativeIsPartial: boolean;
     }[];
   }>
 > {
@@ -231,7 +250,26 @@ export async function runVerification(
     // given the same reasoning-overhead risk, applying more headroom than
     // GenerationAgent's calibrated 8000 as a precaution pending real
     // observed usage. See docs/postmortems/2026-08-24-pilot-v0-remediation.md.
-    maxTokens: 9000,
+    // 20000, set from measurement rather than judgement.
+    //
+    // deepseek-v4-pro bills its chain of thought and its answer out of ONE
+    // max_tokens budget. At 9000, run cmtg7821u (V17) put 22 of this agent's
+    // 35 calls AT the ceiling and lost four of them outright: 9000 tokens
+    // billed, zero characters of visible content, because reasoning consumed
+    // the whole allowance before the answer began. Observed completion tokens
+    // peaked at 11558 — 128% of the cap it was given.
+    //
+    // This agent is the one that opens and reads repository code, so its
+    // failures are not local. All three repositories V17 retrieved stopped at
+    // README_READ, nothing reached CODE_INSPECTED, and with no code read no
+    // claim could rise above REPO_CLAIM — which is exactly why that run's two
+    // failed predictions failed.
+    //
+    // 20000 clears the observed peak with room for the answer on top. It is a
+    // measured floor plus headroom, not a round number: the next revision
+    // should come from the same table (scripts/audit-token-headroom.ts), not
+    // from a hunch.
+    maxTokens: 20000,
     temperature: 0.2,
     signal: ctx.signal,
     runId: ctx.run.id,
@@ -465,6 +503,43 @@ export async function runVerification(
           file: m.file, line: m.line, symbol: m.symbol, matchedTerm: m.matchedTerm, snippet: m.snippet,
         })),
         failureReason: r.failureReason,
+        // Everything that makes a negative PARTIAL rather than exhaustive.
+        //
+        // inspectRepository computes all of these, each added to fix a
+        // specific way a search can quietly stop short, and every one of them
+        // was dropped here — surviving only inside the English prose of an
+        // AgentEvent message that nothing parses. So a repository whose tree
+        // was truncated by GitHub, whose 336 KB implementation file was
+        // skipped by the size cap, and of whose 48 source files only 12 were
+        // opened, stored a verdict identical to one produced by reading
+        // everything.
+        //
+        // That is the defect class at its most consequential: a give-up
+        // recorded as a genuine negative, feeding a NO_CANDIDATE_FOUND that
+        // reads as a statement about the world. Run cmtg7821u hit three of
+        // these caveats at once and the durable record showed none of them.
+        // Read directly, with no `?.` or `?? 0`. Every one of these is a
+        // required field on CodeInspectionResult, so the optional chaining an
+        // earlier version of this block used could never fire — but it would
+        // have turned a missing value into 0, and `0 < 0` is false, so absent
+        // data would have reported the search as exhaustive. Defensive
+        // defaults that mean "fine" are the whole defect. Direct access makes
+        // tsc the guarantee instead.
+        filesExamined: r.filesExamined.length,
+        filesEnumerated: r.filesEnumerated,
+        treeTruncated: r.treeTruncated,
+        readFailures: r.readFailures,
+        matchesTruncatedIn: r.matchesTruncatedIn,
+        oversizeSkipped: r.oversizeSkipped,
+        // One boolean the rest of the pipeline can gate on without re-deriving
+        // the rule. A negative carrying this must not support a target-level
+        // "no candidate exists".
+        negativeIsPartial:
+          r.treeTruncated ||
+          r.readFailures.length > 0 ||
+          r.matchesTruncatedIn.length > 0 ||
+          r.oversizeSkipped.length > 0 ||
+          r.filesExamined.length < r.filesEnumerated,
       })),
     },
     summary:

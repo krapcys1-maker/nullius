@@ -16,16 +16,36 @@ function fakeCompletion(
     completion_tokens: number;
   }> = {},
 ) {
+  // A STREAM, not a single completion object.
+  //
+  // The provider now sets `stream: true`, because a buffered call died at
+  // ~60s of silence while deepseek-v4-pro was still reasoning — eleven of
+  // V16's twenty-eight calls, every one between 60.4s and 60.7s. A mock that
+  // still returned one finished object would keep passing while the real
+  // client returned something this code cannot iterate, which is the exact
+  // shape of defect this suite exists to catch.
+  //
+  // Deliberately emitted as three separate chunks, matching the real wire
+  // format: content arrives split, `finish_reason` lands on the last chunk
+  // that still has a choice, and `usage` arrives on a final chunk carrying no
+  // choices at all. A single fat chunk would let the reader get away with
+  // assuming all three travel together.
+  const content = overrides.content ?? "hello";
+  const head = content.slice(0, Math.ceil(content.length / 2));
+  const tail = content.slice(head.length);
+
   return {
-    choices: [
-      {
-        message: { content: overrides.content ?? "hello" },
-        finish_reason: overrides.finish_reason ?? "stop",
-      },
-    ],
-    usage: {
-      prompt_tokens: overrides.prompt_tokens ?? 10,
-      completion_tokens: overrides.completion_tokens ?? 5,
+    async *[Symbol.asyncIterator]() {
+      yield { choices: [{ delta: { content: head }, finish_reason: null }] };
+      yield { choices: [{ delta: { content: tail }, finish_reason: null }] };
+      yield { choices: [{ delta: {}, finish_reason: overrides.finish_reason ?? "stop" }] };
+      yield {
+        choices: [],
+        usage: {
+          prompt_tokens: overrides.prompt_tokens ?? 10,
+          completion_tokens: overrides.completion_tokens ?? 5,
+        },
+      };
     },
   };
 }

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { prisma } from "@/lib/db/prisma";
+import { latestTournamentOnly } from "@/lib/agents/core/ranking-tournament";
 import { ModelRouter } from "@/lib/models/router";
 import { runAgentJson } from "@/lib/agents/core/prompt";
 import { writeMemory } from "@/lib/agents/core/memory";
@@ -147,10 +148,18 @@ export async function runMetaReview(
       orderBy: { createdAt: "desc" },
       take: 10,
     }),
+    // Scoped to the LATEST tournament. Unscoped, a run that ranked three times
+    // handed this prompt 1,1,1,2,2,2,3,3,3,4 — three superseded tournaments
+    // spliced into one ordered list, with one hypothesis appearing at four
+    // different ranks in the same ten lines.
+    // Fetched newest-first and narrowed to the latest tournament below, not
+    // ordered by rank here. Ranked unscoped, a run that ranked three times
+    // handed this prompt 1,1,1,2,2,2,3,3,3,4 — three superseded tournaments
+    // spliced into one ordered list, with one hypothesis appearing at four
+    // different ranks in the same ten lines.
     prisma.ranking.findMany({
       where: { runId: ctx.run.id },
-      orderBy: { rank: "asc" },
-      take: 10,
+      orderBy: { createdAt: "desc" },
     }),
     prisma.evidence.findMany({
       where: { runId: ctx.run.id },
@@ -196,7 +205,11 @@ export async function runMetaReview(
       .join("\n"),
     "",
     "Rankings (Elo):",
-    rankings.map((r) => `  rank=${r.rank} hypId=${r.hypothesisId} elo=${r.eloScore.toFixed(0)}`).join("\n"),
+    latestTournamentOnly(rankings)
+      .sort((a, b) => a.rank - b.rank)
+      .slice(0, 10)
+      .map((r) => `  rank=${r.rank} hypId=${r.hypothesisId} elo=${r.eloScore.toFixed(0)}`)
+      .join("\n"),
     "",
     "Recent debate rounds (high-level):",
     debates.slice(0, 6).map((d) => `  ${d.hypothesisAId.slice(0, 6)} vs ${d.hypothesisBId.slice(0, 6)} → winner=${d.winnerHypothesisId?.slice(0, 6) ?? "tie"}: ${d.verdict.slice(0, 180)}`).join("\n"),

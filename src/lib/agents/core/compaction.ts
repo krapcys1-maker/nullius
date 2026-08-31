@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db/prisma";
+import { latestTournamentOnly } from "./ranking-tournament";
 import { writeCheckpoint } from "./checkpoint";
 import { writeMemory } from "./memory";
 import { emitEvent } from "./events";
@@ -117,11 +118,21 @@ export async function maybeCompact(runId: string, sessionId: string): Promise<{ 
       where: { runId },
       select: { id: true, title: true, status: true, overallScore: true },
     }),
-    rankings: await prisma.ranking.findMany({
-      where: { runId },
-      select: { hypothesisId: true, rank: true, eloScore: true },
-      orderBy: { rank: "asc" },
-    }),
+    // Latest tournament only. This list is folded into durable `progress`
+    // memory, so an unscoped read does not merely mislead one prompt — it
+    // writes a mixture of superseded tournaments into the record later runs
+    // read back as fact.
+    // Latest tournament only. This list is folded into durable `progress`
+    // memory, so an unscoped read does not merely mislead one prompt — it
+    // writes a mixture of superseded tournaments into the record later runs
+    // read back as fact.
+    rankings: latestTournamentOnly(
+      await prisma.ranking.findMany({
+        where: { runId },
+        select: { hypothesisId: true, rank: true, eloScore: true, createdAt: true },
+        orderBy: { createdAt: "desc" },
+      }),
+    ).sort((a, b) => a.rank - b.rank),
   };
 
   await writeMemory({

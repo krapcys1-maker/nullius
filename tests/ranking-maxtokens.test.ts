@@ -58,7 +58,7 @@ const baseRun = {
 const baseSession = { id: "s1", runId: "r1" } as unknown as import("@prisma/client").AgentSession;
 
 describe("RankingAgent maxTokens config", () => {
-  it("[G] sends the calibrated maxTokens (6000), not the pre-calibration 1500", async () => {
+  it("[G] sends the calibrated maxTokens (9000), not any earlier calibration", async () => {
     await runRanking({
       run: baseRun,
       session: baseSession,
@@ -68,8 +68,17 @@ describe("RankingAgent maxTokens config", () => {
 
     expect(runAgentJsonMock).toHaveBeenCalled();
     for (const call of runAgentJsonMock.mock.calls) {
-      expect(call[0].maxTokens).toBe(6000);
+      // 9000 since 2026-08-31. The earlier 6000 came from a preflight
+      // calibration that measured 56% usage; run cmtg7821u (V17) then measured
+      // this agent live at 5303 completion tokens across 16 calls — 88% of
+      // 6000, with deepseek-v4-pro's chain of thought and its answer sharing
+      // one budget. Nothing failed at 88%, and that is the reason for the
+      // raise rather than an argument against it: a debate truncated
+      // mid-comparison does not error, it returns a shorter verdict, and no
+      // consumer downstream can tell the two apart.
+      expect(call[0].maxTokens).toBe(9000);
       expect(call[0].maxTokens).not.toBe(1500);
+      expect(call[0].maxTokens).not.toBe(6000);
     }
   });
 });
