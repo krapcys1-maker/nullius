@@ -229,7 +229,7 @@ Pipeline internals: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
-## The one bug, wearing five costumes
+## The one bug, wearing seven costumes
 
 Every serious defect found while building this was the same mistake in a new disguise.
 
@@ -255,7 +255,7 @@ entire history: 111 `unsupported`, **zero** `contradicts`. So everything memory 
 as "already failed" was merely unverified — including true statements the system was
 then told, run after run, had been tried and refuted.
 
-**In the gate itself** — found by hand, after all of the above were fixed. Running
+**In the gate itself** — found by hand, after the four above were fixed. Running
 the inspector against a real repository returned `CODE_VERIFIED` on a phrase matched
 at `HippoRAG.py:700`. That line is `- Personalized PageRank based re-ranking`: a
 bullet in a docstring. The gate had *already computed* that the match was prose — it
@@ -275,23 +275,84 @@ using the mechanism, and the verdict cites *that* line. Same repository, after:
 `matched mechanism phrase "personalized pagerank" at src/hipporag/HippoRAG.py:2168 in
 run_ppr`. The implementation, not the advertisement.
 
+**In the query.** Found by running the system, after four rounds of code audit had
+found nothing here. Every run was sending *English sentences* to GitHub's repository
+search:
+
+```
+"code-verified implementations of bitemporal memory extraction with
+ epoch-day normalization"                                          -> 0 results
+"measured evaluations of multi-anchor retrieval fusion compared to
+ top-1-anchored escalation"                                        -> 0 results
+"existing LLM agent memory systems code"                           -> 1 result
+```
+
+Nineteen of twenty queries returned nothing. GitHub matches names, descriptions and
+topics and ANDs every term; prose cannot match. The queries also carried this
+system's *own* evidence vocabulary — `code-verified`, `external benchmark` are
+internal class names no repository description contains, so the run was asking a code
+host for the answer rather than the material.
+
+`CODE_VERIFIED` can only come from reading repository code. So a run required it,
+retrieved **one** repository out of sixteen sources, and reported that no candidate
+existed for all three targets. The emptiness was structural, and three consecutive
+runs read it as a fact about the world. The systems those runs were looking for are
+findable in one keyword: `graphiti` returns `getzep/graphiti`, `hipporag` returns
+`OSU-NLP-Group/HippoRAG`. Nobody had asked in a way that could work.
+
+**In the fix for one of the others** — the most uncomfortable of the seven. The
+context block was being cut by character count, so a fix was written to drop whole
+records instead. It dropped *lines*. Records contain newlines, and the renderer emits
+two or three lines per record on purpose, so it stripped `REJECTED BECAUSE:` off a
+refuted hypothesis and left a bare bullet under a heading that calls it refuted —
+reintroducing, verbatim, a defect fixed hours earlier by the commit it cited in its
+own comment. Every test in that file still passed. It was caught by reading the code
+adversarially, not by running it.
+
 Absence of evidence is not evidence of absence. An agent that cannot hold that
 distinction will confidently hand you a negative result it never earned — and, as the
-fifth case shows, a positive one too.
+fifth case shows, a positive one too. The last two are the reason this list keeps
+growing: the defect survives being understood, and it survives being fixed.
 
 ---
 
 ## Known broken
 
-Public on purpose. See [Issues](../../issues).
+Public on purpose. Each links to an issue with the run id, the stored rows and the
+file:line that produced it. See [Issues](../../issues).
 
+- **The inspection depth field records the verdict, not the depth**, and is false
+  every time it is set. `README_READ` is only ever assigned to an inspection that
+  *did* open source files and found no match — it never means "we only read the
+  README". Three repositories that read 36 files between them are all stored as
+  though their code was never opened. ([#8](../../issues/8))
+- **Recall reports "the bank had nothing" when it was the resolver that dropped
+  everything.** Fourteen candidates returned, twelve unresolvable, `empty: true` —
+  whose contract says "a healthy provider responded and found nothing".
+  ([#9](../../issues/9))
+- **A run can lose every memory record it wrote and report `Retained 18/18`.** The
+  canonical write swallows its errors, and a write-gate rejection is an `info`
+  event that gates nothing. ([#10](../../issues/10))
+- **Code inspection is invisible to the report**, and to the model that concludes no
+  candidate exists. A 24,521-character report mentions none of it.
+  ([#11](../../issues/11))
+- **The largest file in a repository is always skipped**, and it is the likeliest
+  place for the mechanism. A memory repository's 336 KB store implementation was
+  never opened, on five passes. ([#12](../../issues/12))
+- **Two evidence classes cannot be produced by any code path**, and a run may still
+  require them. Coverage now refuses to call that complete; `verifiedArtifacts` is
+  still a permanently-zero field printed in every report. ([#13](../../issues/13))
 - The relevance gate is lexical. A query about conversational **turn-level** memory
   once retrieved a paper on **turn-level traffic flow prediction at road
   intersections**. Partly fixed by anchoring on the run's domain; still lexical.
-- A successful code inspection does not raise the evidence class of the hypothesis it
-  supports, so the capability is currently decorative in the final verdict.
-- Nothing protects the memory bank from concurrent operations.
+  ([#1](../../issues/1))
 - Recall finds mechanism *families* reliably and specific known systems unreliably.
+  A structural cause was found and removed — see below — but the held-out score
+  predates the fix and has not been re-measured. ([#4](../../issues/4))
+
+**Recently closed:** a successful code inspection now does raise the evidence class
+it supports ([#2](../../issues/2)), and the memory bank is protected by a Postgres
+advisory lock ([#3](../../issues/3)).
 
 ---
 
