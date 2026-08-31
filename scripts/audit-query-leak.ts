@@ -127,6 +127,8 @@ export function looksLikeInstruction(q: string): boolean {
   // topics — so each entry here is a compound specific to the pipeline.
   const internalArtifact =
     /\b(final report|candidate list|source corpus|stored sources|evidence class|evidence hierarch|evidence rows?|falsification criteria|open questions|next steps|failure-mode mapping)\b/i;
+  const candidateVerificationCriterion =
+    /\bverification\b.*\bcandidate\b.*\b(existing|measured|code-verified|code verified)\b.*\b(proposed )?design\b/i;
 
   // The keyword-extracted twin of every leaked sentence loses its period and
   // half its words ("Complete evolution passes and final ranking according to
@@ -138,7 +140,7 @@ export function looksLikeInstruction(q: string): boolean {
     return true;
   }
 
-  return words >= 6 && internalArtifact.test(t);
+  return words >= 6 && (internalArtifact.test(t) || candidateVerificationCriterion.test(t));
 }
 
 // Only run when invoked as a script. tests/audit-query-leak.test.ts imports

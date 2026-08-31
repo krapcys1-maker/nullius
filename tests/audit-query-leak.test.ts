@@ -31,6 +31,8 @@ describe("audit heuristic flags instructions the phrase-filter misses", () => {
     "Final report including references, falsification criteria, limitations, open questions, and final recommendation",
     "final candidate list explicit evidence class exact failure-mode",
     "final report including references falsification criteria limitations open",
+    "Verification that each candidate is an existing measured or code-verified system, not merely a proposed design",
+    "verification candidate existing measured code-verified merely design",
   ];
 
   const mustNotFlag = [
